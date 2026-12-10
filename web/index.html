@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#07090e" />
+  <title>Lumus — Ambient Ops Workspace</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
+
+  <!-- Glassy Auth Gate (shown when not logged in) -->
+  <div id="authScreen" class="auth-screen hidden">
+    <div class="auth-card glass-panel">
+      <div class="brand" style="margin-bottom: 16px;">
+        <div class="brand-mark">L</div>
+        <div>
+          <div class="brand-name">Lumus</div>
+          <div class="brand-sub">Encrypted Ambient Ops Workspace</div>
+        </div>
+      </div>
+
+      <div class="auth-tabs">
+        <button id="authTabLogin" class="pill-btn active" type="button">Sign In</button>
+        <button id="authTabRegister" class="pill-btn" type="button">Create Account</button>
+      </div>
+
+      <form id="authForm" class="auth-form">
+        <label id="authWsWrap" class="hidden">
+          <span>Company / Workspace Name</span>
+          <input id="authWorkspaceInput" type="text" class="glass-input" placeholder="e.g. Apex Global Exports" />
+        </label>
+        <label id="authNameWrap" class="hidden">
+          <span>Your Full Name</span>
+          <input id="authNameInput" type="text" class="glass-input" placeholder="e.g. Yamin Haris" />
+        </label>
+        <label>
+          <span>Work Email</span>
+          <input id="authEmailInput" type="email" class="glass-input" placeholder="you@company.com" required />
+        </label>
+        <label>
+          <span>Password</span>
+          <input id="authPasswordInput" type="password" class="glass-input" placeholder="At least 8 characters" required />
+        </label>
+        <div id="authError" class="auth-error hidden"></div>
+        <button id="authSubmitBtn" type="submit" class="glass-btn accent" style="width:100%; padding:10px;">Sign In</button>
+      </form>
+
+      <div class="muted small" style="margin-top:14px; text-align:center;">
+        AES-256-GCM encrypted at rest · Per-user isolated WhatsApp &amp; Gmail
+      </div>
+    </div>
+  </div>
+
+  <div id="appShell" class="app-shell hidden">
+    <!-- Mobile backdrop -->
+    <div id="sidebarBackdrop" class="sidebar-backdrop hidden"></div>
+
+    <!-- Left Glass Sidebar (Codex-style) -->
+    <aside id="sidebar" class="sidebar glass-panel">
+      <div class="sidebar-header">
+        <div class="brand">
+          <div class="brand-mark">L</div>
+          <div>
+            <div class="brand-name">Lumus</div>
+            <div id="workspaceNameLabel" class="brand-sub">Apex Global Exports</div>
+          </div>
+        </div>
+        <button id="newThreadBtn" class="icon-btn" title="New Thread">+</button>
+      </div>
+
+      <div class="section-label">CONNECTIONS</div>
+      <div class="connections-grid">
+        <button id="waStatusPill" class="conn-card" data-open-setup="whatsapp">
+          <span class="dot" id="waDot"></span>
+          <div class="conn-meta">
+            <span class="conn-title">WhatsApp</span>
+            <span class="conn-sub" id="waStatusText">Not linked</span>
+          </div>
+        </button>
+        <button id="emailStatusPill" class="conn-card" data-open-setup="email">
+          <span class="dot" id="emailDot"></span>
+          <div class="conn-meta">
+            <span class="conn-title">Email</span>
+            <span class="conn-sub" id="emailStatusText">Not linked</span>
+          </div>
+        </button>
+      </div>
+
+      <div class="section-label">THREADS</div>
+      <div id="threadList" class="thread-list"></div>
+
+      <div class="inbox-header-row">
+        <div class="section-label" style="margin:0;">LIVE INBOX</div>
+        <div class="filter-pills">
+          <button id="filterImportantBtn" class="pill-btn active">Important</button>
+          <button id="filterAllBtn" class="pill-btn">All</button>
+        </div>
+      </div>
+      <div id="inboxList" class="inbox-list"></div>
+    </aside>
+
+    <!-- Main Codex Workspace -->
+    <main class="workspace">
+      <header class="topbar glass-panel">
+        <div class="topbar-left">
+          <button id="menuToggleBtn" class="icon-btn mobile-only" aria-label="Menu">☰</button>
+          <div class="thread-heading">
+            <span id="activeThreadTitle">Daily Export Triage &amp; Follow-ups</span>
+            <span id="modelBadge" class="mono-badge">Demo Mode</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span id="userBadge" class="mono-badge"></span>
+          <button id="openMemoryBtn" class="glass-btn">Memory &amp; Logs</button>
+          <button id="openSetupBtn" class="glass-btn primary-subtle">Setup &amp; API</button>
+          <button id="logoutBtn" class="glass-btn danger" title="Sign out">Logout</button>
+        </div>
+      </header>
+
+      <section id="messageStream" class="message-stream"></section>
+
+      <footer class="composer-wrap">
+        <div class="quick-chips">
+          <button class="chip" data-prompt="Summarize my latest synced WhatsApp messages and flag anything urgent.">Summarize live chats</button>
+          <button class="chip" data-prompt="Who is waiting for a reply right now?">Who needs a reply?</button>
+          <button class="chip" data-prompt="Draft a short WhatsApp test message to my own number (+919074713467) saying 'Lumus live test working'.">Draft test message</button>
+        </div>
+        <form id="composerForm" class="composer glass-panel">
+          <textarea
+            id="composerInput"
+            rows="1"
+            placeholder="Ask Lumus to triage buyers, draft WhatsApp/email replies, or track shipments…"
+          ></textarea>
+          <button id="sendBtn" type="submit" class="glass-btn send-btn">Run ↵</button>
+        </form>
+      </footer>
+    </main>
+  </div>
+
+  <!-- 1-Click Setup & Onboarding Modal -->
+  <div id="setupModal" class="modal-overlay hidden">
+    <div class="modal-card glass-panel">
+      <div class="modal-header">
+        <div>
+          <h2>Workspace Setup</h2>
+          <p class="muted">Connect WhatsApp, Email, and your LLM API backend in under a minute.</p>
+        </div>
+        <button id="closeSetupBtn" class="icon-btn">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- 1. WhatsApp QR -->
+        <div class="setup-block">
+          <div class="setup-head">
+            <div>
+              <h3>1. WhatsApp Link</h3>
+              <p class="muted">Scan QR code from WhatsApp → Linked Devices.</p>
+            </div>
+            <span id="modalWaBadge" class="mono-badge">Disconnected</span>
+          </div>
+          <div id="waQrArea" class="qr-area hidden">
+            <img id="waQrImg" alt="Live WhatsApp QR Code" />
+            <div class="qr-actions">
+              <p id="waQrHint" class="muted small">Open WhatsApp on your phone → Linked Devices → Link a Device → scan this QR. Auto-detects connection.</p>
+            </div>
+          </div>
+          <div class="row-actions">
+            <button id="waGenQrBtn" class="glass-btn accent">Generate Live WhatsApp QR</button>
+            <button id="waDisconnectBtn" class="glass-btn danger hidden">Logout &amp; Unlink</button>
+          </div>
+        </div>
+
+        <!-- 2. Real Email (Clean Sign in with Google + IMAP fallback) -->
+        <div class="setup-block">
+          <div class="setup-head">
+            <div>
+              <h3>2. Company Email</h3>
+              <p class="muted">Click Sign in with Google to choose any signed-in Gmail account.</p>
+            </div>
+            <span id="modalEmailBadge" class="mono-badge">Disconnected</span>
+          </div>
+
+          <div class="row-actions">
+            <button id="googleSignInBtn" class="glass-btn accent">Sign in with Google</button>
+            <button id="emailSyncBtn" class="glass-btn hidden">Sync Now</button>
+            <button id="emailDisconnectBtn" class="glass-btn danger hidden">Disconnect</button>
+          </div>
+          <span id="emailFeedback" class="muted small"></span>
+
+          <details style="margin-top:4px;">
+            <summary class="muted small" style="cursor:pointer;">Other Company Email (Zoho / Outlook / Custom IMAP)</summary>
+            <div class="form-grid" style="margin-top:8px;">
+              <label>
+                <span>Provider</span>
+                <select id="emailProviderSelect" class="glass-input">
+                  <option value="zoho">Zoho Mail (India)</option>
+                  <option value="outlook">Outlook / Microsoft 365</option>
+                  <option value="custom">Custom IMAP / SMTP</option>
+                </select>
+              </label>
+              <label>
+                <span>Email Address</span>
+                <input id="emailInput" type="email" class="glass-input" placeholder="ops@company.com" />
+              </label>
+              <label>
+                <span>Password</span>
+                <input id="emailPassInput" type="password" class="glass-input" placeholder="Email password" />
+              </label>
+              <label>
+                <span>IMAP Host (optional)</span>
+                <input id="emailImapInput" type="text" class="glass-input" placeholder="imap.zoho.in" />
+              </label>
+            </div>
+            <div class="row-actions" style="margin-top:8px;">
+              <button id="emailConnectBtn" class="glass-btn">Connect IMAP</button>
+            </div>
+          </details>
+        </div>
+
+        <!-- 3. LLM API Backend -->
+        <form id="llmForm" class="setup-block">
+          <div class="setup-head">
+            <div>
+              <h3>3. LLM API Backend</h3>
+              <p class="muted">Zero-retention API routing. Keys are masked and never exposed to clients.</p>
+            </div>
+            <span id="modalKeyBadge" class="mono-badge">No Key</span>
+          </div>
+          <div class="form-grid">
+            <label>
+              <span>Company / Workspace</span>
+              <input id="wsNameInput" type="text" class="glass-input" placeholder="Apex Global Exports" />
+            </label>
+            <label>
+              <span>Provider</span>
+              <select id="providerSelect" class="glass-input">
+                <option value="agy">Antigravity (agy CLI — Fast)</option>
+                <option value="gemini">Google Gemini API</option>
+                <option value="openai">OpenAI / Compatible</option>
+                <option value="anthropic">Anthropic (Claude)</option>
+                <option value="ollama">Ollama (Local)</option>
+              </select>
+            </label>
+            <label>
+              <span>Model</span>
+              <input id="modelInput" type="text" class="glass-input" placeholder="gpt-4o-mini" />
+            </label>
+            <label>
+              <span>Base URL (for OpenAI-compatible / Ollama)</span>
+              <input id="baseUrlInput" type="text" class="glass-input" placeholder="https://api.openai.com/v1" />
+            </label>
+          </div>
+          <label class="full-width">
+            <span>API Key</span>
+            <input id="apiKeyInput" type="password" class="glass-input" placeholder="sk-... (leave blank to keep existing)" />
+          </label>
+          <div class="row-actions">
+            <button type="submit" class="glass-btn accent">Save Backend Config</button>
+            <span id="saveFeedback" class="muted small"></span>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Memory & Activity Logs Modal -->
+  <div id="memoryModal" class="modal-overlay hidden">
+    <div class="modal-card glass-panel">
+      <div class="modal-header">
+        <div>
+          <h2>Memory &amp; Local Logs</h2>
+          <p class="muted">Persistent workspace memory (injected into Lumus) and live system audit log.</p>
+        </div>
+        <button id="closeMemoryBtn" class="icon-btn">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="setup-block">
+          <div class="setup-head">
+            <h3>Workspace Memory (data/memory.md)</h3>
+            <button id="saveMemoryBtn" class="glass-btn accent">Save Memory</button>
+          </div>
+          <textarea id="memoryTextarea" class="glass-input mono-textarea" rows="8"></textarea>
+          <span id="memoryFeedback" class="muted small"></span>
+        </div>
+
+        <div class="setup-block">
+          <div class="setup-head">
+            <h3>Activity Log (data/activity.log)</h3>
+            <button id="refreshLogsBtn" class="glass-btn">Refresh</button>
+          </div>
+          <div id="logsContainer" class="logs-box"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

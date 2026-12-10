@@ -1,0 +1,5 @@
+# Replace with your real domain (e.g. app.lumus.in) before running on a VPS.
+# Caddy automatically provisions and renews Let's Encrypt HTTPS certificates.
+{$LUMUS_DOMAIN:localhost} {
+    reverse_proxy lumus:4173
+}

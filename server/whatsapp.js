@@ -1,0 +1,527 @@
+const fs = require('fs');
+const path = require('path');
+const QRCode = require('qrcode');
+const pino = require('pino');
+const { logAudit, upsertInboxItem, clearInboxChannel, getInboxItems } = require('./db');
+const { extractPdfText, extractImageOcr, transcribeAudio } = require('./media');
+
+const AUTH_BASE_DIR = path.join(__dirname, '..', 'data', 'wa-auth');
+const MEDIA_BASE_DIR = path.join(__dirname, '..', 'data', 'media');
+
+// Per-user isolated Baileys session registry: Map<userId, SessionCtx>
+const sessions = new Map();
+
+function getAuthDir(userId) {
+  const safeId = String(userId).replace(/[^a-zA-Z0-9_-]/g, '');
+  return path.join(AUTH_BASE_DIR, safeId);
+}
+
+function getMediaDir(userId) {
+  const safeId = String(userId).replace(/[^a-zA-Z0-9_-]/g, '');
+  return path.join(MEDIA_BASE_DIR, safeId);
+}
+
+function getSessionCtx(userId) {
+  if (!sessions.has(userId)) {
+    const existingChats = new Map();
+    for (const item of getInboxItems(userId, 100)) {
+      if (item.channel === 'whatsapp') existingChats.set(item.jid || item.id, item);
+    }
+    sessions.set(userId, {
+      userId,
+      sock: null,
+      downloadMedia: null,
+      starting: false,
+      chats: existingChats,
+      state: {
+        status: 'disconnected',
+        phone: null,
+        name: null,
+        qrDataUrl: null,
+        qrUpdatedAt: null,
+        lastError: null,
+        lastSync: null,
+      },
+    });
+  }
+  return sessions.get(userId);
+}
+
+function cleanPhoneFromJid(jid) {
+  return String(jid || '').split('@')[0].split(':')[0];
+}
+
+function formatTime(ts) {
+  if (!ts) return 'Just now';
+  const ms = Number(ts) > 1e12 ? Number(ts) : Number(ts) * 1000;
+  try {
+    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return 'Recent';
+  }
+}
+
+function extractText(msg) {
+  const m = msg?.message;
+  if (!m) return '';
+  return (
+    m.conversation ||
+    m.extendedTextMessage?.text ||
+    m.imageMessage?.caption ||
+    m.videoMessage?.caption ||
+    m.documentMessage?.caption ||
+    (m.imageMessage ? '[Image]' : '') ||
+    (m.audioMessage ? '[Voice note]' : '') ||
+    (m.videoMessage ? '[Video]' : '') ||
+    (m.documentMessage ? `[Document: ${m.documentMessage.fileName || 'file'}]` : '') ||
+    ''
+  ).trim();
+}
+
+async function processMediaAttachment(ctx, msg, jid, msgId, senderPrefix) {
+  if (!ctx.downloadMedia || !msg?.message) return;
+  const m = msg.message;
+  const isVoice = Boolean(m.audioMessage);
+  const isPdf = Boolean(
+    m.documentMessage &&
+      (String(m.documentMessage.mimetype || '').includes('pdf') ||
+        String(m.documentMessage.fileName || '').toLowerCase().endsWith('.pdf'))
+  );
+  const isImage = Boolean(m.imageMessage);
+
+  if (!isVoice && !isPdf && !isImage) return;
+
+  try {
+    const mediaDir = getMediaDir(ctx.userId);
+    fs.mkdirSync(mediaDir, { recursive: true });
+    const buf = await ctx.downloadMedia(msg, 'buffer', {});
+    if (!buf || buf.length === 0) return;
+
+    const safeMsgId = String(msgId || Date.now()).replace(/[^a-zA-Z0-9_-]/g, '');
+    let mediaType = '';
+    let extractedLabel = '';
+    let mediaText = '';
+
+    if (isVoice) {
+      const p = path.join(mediaDir, `${safeMsgId}.ogg`);
+      fs.writeFileSync(p, buf);
+      logAudit(ctx.userId, 'media', `Transcribing voice note from ${ctx.chats.get(jid)?.contact || jid}…`);
+      const res = await transcribeAudio(p);
+      if (res?.text) {
+        mediaType = 'voice';
+        mediaText = res.text;
+        extractedLabel = `[Voice (${res.language}): "${res.text}"]`;
+      }
+    } else if (isPdf) {
+      const p = path.join(mediaDir, `${safeMsgId}.pdf`);
+      fs.writeFileSync(p, buf);
+      const fname = m.documentMessage.fileName || 'document.pdf';
+      logAudit(ctx.userId, 'media', `Extracting PDF text from ${fname}…`);
+      const text = await extractPdfText(p);
+      if (text) {
+        mediaType = 'pdf';
+        mediaText = text;
+        extractedLabel = `[PDF: ${fname}] ${text.slice(0, 260)}`;
+      }
+    } else if (isImage) {
+      const p = path.join(mediaDir, `${safeMsgId}.jpg`);
+      fs.writeFileSync(p, buf);
+      const text = await extractImageOcr(p);
+      if (text) {
+        mediaType = 'image';
+        mediaText = text;
+        const caption = m.imageMessage.caption ? `${m.imageMessage.caption} | ` : '';
+        extractedLabel = `${caption}[Image OCR: "${text.slice(0, 220)}"]`;
+      }
+    }
+
+    if (!extractedLabel) return;
+
+    const chat = ctx.chats.get(jid);
+    if (chat) {
+      const fromMe = Boolean(msg.key?.fromMe);
+      const formatted = fromMe ? `You: ${extractedLabel}` : `${senderPrefix}${extractedLabel}`;
+      const entry = chat.messages.find((x) => x.id === msgId);
+      if (entry) entry.text = extractedLabel;
+      chat.mediaType = mediaType;
+      chat.mediaText = mediaText;
+      chat.lastMessage = formatted;
+      chat.summary = formatted.slice(0, 140);
+      upsertInboxItem(ctx.userId, chat);
+      logAudit(ctx.userId, 'media', `Extracted ${mediaType} content (${mediaText.length} chars) from ${chat.contact}`);
+    }
+  } catch (err) {
+    logAudit(ctx.userId, 'media', `Media extraction failed: ${err.message}`, 'ERROR');
+  }
+}
+
+function upsertMessage(ctx, msg) {
+  const jid = msg?.key?.remoteJid;
+  if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter')) return;
+  const text = extractText(msg);
+  if (!text) return;
+
+  const fromMe = Boolean(msg.key?.fromMe);
+  const ts = msg.messageTimestamp || Math.floor(Date.now() / 1000);
+  const tsMs = Number(ts) > 1e12 ? Number(ts) : Number(ts) * 1000;
+  const senderPrefix = jid.endsWith('@g.us') && !fromMe && msg.pushName ? `${msg.pushName}: ` : '';
+
+  const existing = ctx.chats.get(jid) || {
+    id: jid,
+    jid,
+    channel: 'whatsapp',
+    contact: (!fromMe && msg.pushName) || cleanPhoneFromJid(jid),
+    unread: !fromMe,
+    timestamp: formatTime(ts),
+    summary: text.slice(0, 120),
+    lastMessage: fromMe ? `You: ${text}` : `${senderPrefix}${text}`,
+    mediaType: '',
+    mediaText: '',
+    messages: [],
+    updatedMs: tsMs,
+  };
+
+  if (!fromMe && msg.pushName && existing.contact === cleanPhoneFromJid(jid)) {
+    existing.contact = msg.pushName;
+  }
+
+  if (tsMs >= (existing.updatedMs || 0)) {
+    existing.unread = !fromMe;
+    existing.timestamp = formatTime(ts);
+    existing.lastMessage = fromMe ? `You: ${text}` : `${senderPrefix}${text}`;
+    existing.summary = existing.lastMessage.slice(0, 120);
+    existing.updatedMs = tsMs;
+  }
+
+  const msgId = msg.key?.id || `m-${tsMs}`;
+  if (!existing.messages.some((m) => m.id === msgId)) {
+    existing.messages.push({
+      id: msgId,
+      fromMe,
+      sender: fromMe ? 'You' : msg.pushName || existing.contact,
+      text,
+      timestamp: formatTime(ts),
+    });
+    if (existing.messages.length > 20) existing.messages = existing.messages.slice(-20);
+  }
+
+  ctx.chats.set(jid, existing);
+  ctx.state.lastSync = new Date().toISOString();
+  upsertInboxItem(ctx.userId, existing);
+
+  if (jid.endsWith('@g.us') && ctx.sock && existing.contact === cleanPhoneFromJid(jid)) {
+    ctx.sock
+      .groupMetadata(jid)
+      .then((meta) => {
+        if (meta?.subject && ctx.chats.has(jid)) {
+          ctx.chats.get(jid).contact = meta.subject;
+          upsertInboxItem(ctx.userId, ctx.chats.get(jid));
+        }
+      })
+      .catch(() => {});
+  }
+
+  if (ctx.sock && (msg?.message?.audioMessage || msg?.message?.documentMessage || msg?.message?.imageMessage)) {
+    processMediaAttachment(ctx, msg, jid, msgId, senderPrefix).catch(() => {});
+  }
+}
+
+async function startWhatsApp(userId) {
+  const ctx = getSessionCtx(userId);
+  if (ctx.starting) return getWhatsAppStatus(userId);
+  if (ctx.sock && (ctx.state.status === 'connected' || ctx.state.status === 'qr_ready')) {
+    return getWhatsAppStatus(userId);
+  }
+
+  ctx.starting = true;
+  ctx.state.status = 'connecting';
+  ctx.state.lastError = null;
+
+  try {
+    const baileys = await import('@whiskeysockets/baileys');
+    const makeWASocket = baileys.makeWASocket || baileys.default;
+    const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage } = baileys;
+    ctx.downloadMedia = downloadMediaMessage;
+
+    const authDir = getAuthDir(userId);
+    fs.mkdirSync(authDir, { recursive: true });
+    const { state, saveCreds } = await useMultiFileAuthState(authDir);
+    let version;
+    try {
+      const latest = await fetchLatestBaileysVersion();
+      version = latest.version;
+    } catch {
+      version = undefined;
+    }
+
+    const sock = makeWASocket({
+      auth: state,
+      version,
+      logger: pino({ level: 'silent' }),
+      browser: ['Lumus Desktop', 'Chrome', '1.0.0'],
+      syncFullHistory: true,
+      markOnlineOnConnect: false,
+    });
+    ctx.sock = sock;
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        try {
+          ctx.state.qrDataUrl = await QRCode.toDataURL(qr, {
+            width: 260,
+            margin: 2,
+            color: { dark: '#0f172a', light: '#ffffff' },
+          });
+          ctx.state.qrUpdatedAt = new Date().toISOString();
+          ctx.state.status = 'qr_ready';
+          logAudit(userId, 'whatsapp', 'Live QR code ready to scan');
+        } catch (e) {
+          ctx.state.lastError = `QR render error: ${e.message}`;
+        }
+      }
+
+      if (connection === 'open') {
+        ctx.state.status = 'connected';
+        ctx.state.qrDataUrl = null;
+        ctx.state.phone = cleanPhoneFromJid(sock?.user?.id);
+        ctx.state.name = sock?.user?.name || null;
+        ctx.state.lastSync = new Date().toISOString();
+        ctx.state.lastError = null;
+        logAudit(userId, 'whatsapp', `Connected as +${ctx.state.phone} (${ctx.chats.size} cached chats)`);
+
+        sock
+          .groupFetchAllParticipating()
+          .then((groups) => {
+            let resolved = 0;
+            for (const [gjid, meta] of Object.entries(groups || {})) {
+              if (meta?.subject && ctx.chats.has(gjid)) {
+                ctx.chats.get(gjid).contact = meta.subject;
+                upsertInboxItem(userId, ctx.chats.get(gjid));
+                resolved++;
+              }
+            }
+            if (resolved > 0) logAudit(userId, 'whatsapp', `Resolved ${resolved} group names`);
+          })
+          .catch(() => {});
+      }
+
+      if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const loggedOut = statusCode === DisconnectReason.loggedOut;
+        ctx.sock = null;
+        ctx.starting = false;
+
+        if (loggedOut) {
+          ctx.state = {
+            status: 'disconnected',
+            phone: null,
+            name: null,
+            qrDataUrl: null,
+            qrUpdatedAt: null,
+            lastError: 'Logged out from phone',
+            lastSync: null,
+          };
+          ctx.chats.clear();
+          clearInboxChannel(userId, 'whatsapp');
+          fs.rmSync(authDir, { recursive: true, force: true });
+          logAudit(userId, 'whatsapp', 'Logged out from phone; cleared auth & inbox', 'WARN');
+        } else {
+          ctx.state.status = 'connecting';
+          ctx.state.lastError = lastDisconnect?.error?.message || 'Reconnecting…';
+          setTimeout(() => {
+            startWhatsApp(userId).catch(() => {});
+          }, 3000);
+        }
+      }
+    });
+
+    sock.ev.on('contacts.upsert', (contacts) => {
+      if (!Array.isArray(contacts)) return;
+      for (const c of contacts) {
+        const name = c.name || c.notify || c.verifiedName;
+        if (c.id && name && ctx.chats.has(c.id)) {
+          ctx.chats.get(c.id).contact = name;
+          upsertInboxItem(userId, ctx.chats.get(c.id));
+        }
+      }
+    });
+
+    sock.ev.on('messaging-history.set', ({ messages, chats }) => {
+      if (Array.isArray(chats)) {
+        for (const c of chats) {
+          if (!c.id || c.id === 'status@broadcast' || c.id.endsWith('@newsletter')) continue;
+          if (!ctx.chats.has(c.id)) {
+            const item = {
+              id: c.id,
+              jid: c.id,
+              channel: 'whatsapp',
+              contact: c.name || c.notify || cleanPhoneFromJid(c.id),
+              unread: Boolean(c.unreadCount && c.unreadCount > 0),
+              timestamp: c.conversationTimestamp ? formatTime(c.conversationTimestamp) : 'Synced',
+              summary: 'Synced chat',
+              lastMessage: 'Synced chat',
+              mediaType: '',
+              mediaText: '',
+              messages: [],
+              updatedMs: (Number(c.conversationTimestamp) || 0) * 1000,
+            };
+            ctx.chats.set(c.id, item);
+            upsertInboxItem(userId, item);
+          } else if (c.name) {
+            ctx.chats.get(c.id).contact = c.name;
+            upsertInboxItem(userId, ctx.chats.get(c.id));
+          }
+        }
+      }
+      if (Array.isArray(messages)) {
+        for (const m of messages) upsertMessage(ctx, m);
+      }
+      logAudit(userId, 'whatsapp', `History synced (${chats?.length || 0} chats, ${messages?.length || 0} messages)`);
+    });
+
+    sock.ev.on('messages.upsert', ({ messages }) => {
+      if (!Array.isArray(messages)) return;
+      for (const m of messages) upsertMessage(ctx, m);
+    });
+  } catch (err) {
+    ctx.state.status = 'disconnected';
+    ctx.state.lastError = err.message;
+    logAudit(userId, 'whatsapp', `Start failed: ${err.message}`, 'ERROR');
+  } finally {
+    ctx.starting = false;
+  }
+
+  return getWhatsAppStatus(userId);
+}
+
+async function waitForQR(userId, timeoutMs = 15000) {
+  await startWhatsApp(userId);
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const st = getWhatsAppStatus(userId);
+    if (st.status === 'qr_ready' && st.qrDataUrl) return st;
+    if (st.status === 'connected') return st;
+    if (st.status === 'disconnected' && st.lastError) return st;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  return getWhatsAppStatus(userId);
+}
+
+async function disconnectWhatsApp(userId) {
+  const ctx = getSessionCtx(userId);
+  try {
+    if (ctx.sock) {
+      await ctx.sock.logout().catch(() => {});
+      ctx.sock.end?.();
+    }
+  } finally {
+    ctx.sock = null;
+    ctx.starting = false;
+    ctx.chats.clear();
+    clearInboxChannel(userId, 'whatsapp');
+    fs.rmSync(getAuthDir(userId), { recursive: true, force: true });
+    ctx.state = {
+      status: 'disconnected',
+      phone: null,
+      name: null,
+      qrDataUrl: null,
+      qrUpdatedAt: null,
+      lastError: null,
+      lastSync: null,
+    };
+    logAudit(userId, 'whatsapp', 'Disconnected and unlinked WhatsApp session');
+  }
+  return getWhatsAppStatus(userId);
+}
+
+function resolveJid(ctx, target) {
+  if (!target) return null;
+  const raw = String(target).trim();
+  if (raw.includes('@')) {
+    const [left, right] = raw.split('@');
+    return `${left.replace(/^\+/, '')}@${right}`;
+  }
+
+  const lower = raw.toLowerCase();
+  for (const chat of ctx.chats.values()) {
+    if (
+      chat.contact.toLowerCase() === lower ||
+      chat.contact.toLowerCase().includes(lower) ||
+      cleanPhoneFromJid(chat.jid) === raw.replace(/\D/g, '')
+    ) {
+      return chat.jid;
+    }
+  }
+
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length >= 10) return `${digits}@s.whatsapp.net`;
+  return null;
+}
+
+async function sendWhatsAppMessage(userId, jidOrContact, text) {
+  const ctx = getSessionCtx(userId);
+  if (!ctx.sock || ctx.state.status !== 'connected') {
+    throw new Error('WhatsApp is not connected. Scan the QR code in Setup first.');
+  }
+  const jid = resolveJid(ctx, jidOrContact);
+  if (!jid) {
+    throw new Error(`Could not resolve WhatsApp contact "${jidOrContact}".`);
+  }
+  await ctx.sock.sendMessage(jid, { text });
+
+  const existing = ctx.chats.get(jid) || {
+    id: jid,
+    jid,
+    channel: 'whatsapp',
+    contact: cleanPhoneFromJid(jid),
+    unread: false,
+    timestamp: 'Just now',
+    summary: `You: ${text}`,
+    lastMessage: `You: ${text}`,
+    mediaType: '',
+    mediaText: '',
+    messages: [],
+    updatedMs: Date.now(),
+  };
+  existing.unread = false;
+  existing.lastMessage = `You: ${text}`;
+  existing.summary = existing.lastMessage.slice(0, 120);
+  existing.timestamp = 'Just now';
+  existing.updatedMs = Date.now();
+  existing.messages.push({ id: `sent-${Date.now()}`, fromMe: true, sender: 'You', text, timestamp: 'Just now' });
+  ctx.chats.set(jid, existing);
+  upsertInboxItem(userId, existing);
+
+  logAudit(userId, 'whatsapp', `Sent message to ${existing.contact} (${jid})`);
+  return { ok: true, jid };
+}
+
+function getWhatsAppStatus(userId) {
+  const ctx = getSessionCtx(userId);
+  return {
+    ...ctx.state,
+    mode: 'live-baileys',
+    chatCount: ctx.chats.size,
+  };
+}
+
+function restoreSavedSessions(userIds) {
+  for (const uid of userIds) {
+    if (fs.existsSync(path.join(getAuthDir(uid), 'creds.json'))) {
+      startWhatsApp(uid).catch(() => {});
+    }
+  }
+}
+
+module.exports = {
+  startWhatsApp,
+  waitForQR,
+  disconnectWhatsApp,
+  sendWhatsAppMessage,
+  getWhatsAppStatus,
+  restoreSavedSessions,
+};

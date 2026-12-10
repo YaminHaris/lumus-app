@@ -1,0 +1,9 @@
+{
+  "name": "Lumus",
+  "short_name": "Lumus",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#07090e",
+  "theme_color": "#07090e",
+  "description": "Ambient B2B AI Copilot for WhatsApp, Email, and Operations"
+}

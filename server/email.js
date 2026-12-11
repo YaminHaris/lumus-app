@@ -1,6 +1,18 @@
 const { ImapFlow } = require('imapflow');
 const nodemailer = require('nodemailer');
 const { logAudit, upsertInboxItem, clearInboxChannel } = require('./db');
+const { isPrivateHost } = require('./security');
+
+const ALLOWED_MAIL_PORTS = new Set([993, 465, 587]);
+
+function assertSafeMailHost(host, port) {
+  if (!host || isPrivateHost(host)) {
+    throw new Error('Blocked unsafe mail host (private/loopback addresses are not permitted).');
+  }
+  if (!ALLOWED_MAIL_PORTS.has(Number(port))) {
+    throw new Error('Only standard encrypted mail ports (993, 465, 587) are permitted.');
+  }
+}
 
 const PRESETS = {
   gmail: { imapHost: 'imap.gmail.com', imapPort: 993, smtpHost: 'smtp.gmail.com', smtpPort: 465, smtpSecure: true },
@@ -43,6 +55,7 @@ async function syncEmailsImap(userId, rawCfg, limit = 15) {
   if (!cfg.imapHost) {
     throw new Error('IMAP host is required.');
   }
+  assertSafeMailHost(cfg.imapHost, cfg.imapPort);
 
   const client = new ImapFlow({
     host: cfg.imapHost,
@@ -110,13 +123,37 @@ async function syncEmailsImap(userId, rawCfg, limit = 15) {
   }
 }
 
-async function sendEmailSmtp(userId, rawCfg, { to, subject, text }) {
+const fs = require('fs');
+const path = require('path');
+const { resolveApprovedPath } = require('./workspace_files');
+
+async function sendEmailSmtp(
+  userId,
+  rawCfg,
+  { to, subject, text, attachmentPath = null, attachmentBuffer = null, attachmentName = null }
+) {
   const cfg = resolveMailConfig(rawCfg);
   if (!cfg.address || !cfg.password || !cfg.smtpHost) {
     throw new Error('Email is not connected.');
   }
   if (!to || !String(to).includes('@')) {
     throw new Error(`Invalid recipient email: "${to}"`);
+  }
+  assertSafeMailHost(cfg.smtpHost, cfg.smtpPort);
+
+  const mailOptions = {
+    from: cfg.address,
+    to: String(to).trim(),
+    subject: subject || 'Follow-up',
+    text: String(text || ''),
+  };
+
+  if (attachmentBuffer) {
+    mailOptions.attachments = [{ filename: attachmentName || 'attachment', content: attachmentBuffer }];
+  } else if (attachmentPath) {
+    const resolved = resolveApprovedPath(userId, attachmentPath);
+    if (!fs.existsSync(resolved)) throw new Error(`Attachment not found: ${resolved}`);
+    mailOptions.attachments = [{ filename: path.basename(resolved), path: resolved }];
   }
 
   const transporter = nodemailer.createTransport({
@@ -126,14 +163,9 @@ async function sendEmailSmtp(userId, rawCfg, { to, subject, text }) {
     auth: { user: cfg.address, pass: cfg.password },
   });
 
-  const info = await transporter.sendMail({
-    from: cfg.address,
-    to: String(to).trim(),
-    subject: subject || 'Follow-up',
-    text: String(text || ''),
-  });
+  const info = await transporter.sendMail(mailOptions);
 
-  logAudit(userId, 'email', `Sent email via SMTP to ${to}`);
+  logAudit(userId, 'email', `Sent email via SMTP to ${to}${attachmentBuffer || attachmentPath ? ` (attached: ${attachmentName || path.basename(attachmentPath)})` : ''}`);
   return { ok: true, messageId: info.messageId };
 }
 

@@ -2,6 +2,13 @@ services:
   lumus:
     build: .
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     env_file:
       - .env
     environment:
@@ -10,6 +17,11 @@ services:
       - PORT=4173
     volumes:
       - ./data:/app/data
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+          cpus: '2.0'
 
   caddy:
     image: caddy:2-alpine

@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { DatabaseSync } = require('node:sqlite');
-const { encryptSecret, decryptSecret, maskSecret } = require('./security');
+const { encryptSecret, decryptSecret, maskSecret, hashSessionToken } = require('./security');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const DB_PATH = path.join(DATA_DIR, 'lumus.db');
@@ -117,6 +117,16 @@ db.exec(`
     created_at TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS approved_folders (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    folder_path TEXT NOT NULL,
+    label TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(user_id, folder_path),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
   CREATE INDEX IF NOT EXISTS idx_inbox_user_updated ON inbox_items(user_id, updated_ms DESC);
   CREATE INDEX IF NOT EXISTS idx_threads_user_updated ON threads(user_id, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, created_at ASC);
@@ -141,10 +151,17 @@ function logAudit(userId, category, message, level = 'INFO') {
   }
 }
 
-function getAuditLogs(userId, limit = 60) {
+function getAuditLogs(userId, role = 'member', limit = 60) {
+  if (role === 'owner') {
+    return db
+      .prepare(
+        'SELECT id, level, category, message, created_at AS time FROM audit_logs WHERE user_id = ? OR user_id IS NULL ORDER BY id DESC LIMIT ?'
+      )
+      .all(userId, limit);
+  }
   return db
     .prepare(
-      'SELECT id, level, category, message, created_at AS time FROM audit_logs WHERE user_id = ? OR user_id IS NULL ORDER BY id DESC LIMIT ?'
+      'SELECT id, level, category, message, created_at AS time FROM audit_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?'
     )
     .all(userId, limit);
 }
@@ -170,8 +187,8 @@ function createWorkspaceAndUser({ workspaceName, name, email, passwordHash, role
     'INSERT INTO users (id, workspace_id, email, name, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
   ).run(userId, wsId, email.toLowerCase().trim(), name.trim(), role, passwordHash, now);
 
-  const defaultProvider = process.env.DEFAULT_LLM_PROVIDER || 'agy';
-  const defaultModel = process.env.DEFAULT_LLM_MODEL || (defaultProvider === 'agy' ? 'Gemini 4 Hydrogen (Low)' : 'gemini-2.0-flash');
+  const defaultProvider = process.env.DEFAULT_LLM_PROVIDER || 'gemini';
+  const defaultModel = process.env.DEFAULT_LLM_MODEL || (defaultProvider === 'agy' ? 'Gemini 4 Hydrogen (Low)' : 'gemini-2.5-flash');
   const defaultBaseUrl = defaultProvider === 'agy' ? 'local-agy-cli' : 'https://generativelanguage.googleapis.com';
   const defaultKey = process.env.DEFAULT_LLM_API_KEY || (defaultProvider === 'agy' ? 'agy' : '');
 
@@ -234,8 +251,10 @@ function updateWorkspaceName(workspaceId, name) {
 function createSession(userId, token, ttlMs = 7 * 24 * 60 * 60 * 1000) {
   const now = new Date().toISOString();
   const expiresAt = Date.now() + ttlMs;
+  const hashed = hashSessionToken(token);
+  db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
   db.prepare('INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)').run(
-    token,
+    hashed,
     userId,
     expiresAt,
     now
@@ -244,6 +263,7 @@ function createSession(userId, token, ttlMs = 7 * 24 * 60 * 60 * 1000) {
 
 function getSessionUser(token) {
   if (!token) return null;
+  const hashed = hashSessionToken(token);
   const row = db
     .prepare(
       `SELECT s.expires_at, u.*, w.name AS workspace_name
@@ -252,17 +272,17 @@ function getSessionUser(token) {
        JOIN workspaces w ON u.workspace_id = w.id
        WHERE s.token = ?`
     )
-    .get(token);
+    .get(hashed);
   if (!row) return null;
   if (row.expires_at < Date.now()) {
-    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(hashed);
     return null;
   }
   return row;
 }
 
 function deleteSession(token) {
-  if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+  if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(hashSessionToken(token));
 }
 
 function getUserSettings(userId) {
@@ -507,6 +527,31 @@ function getInboxItems(userId, limit = 50) {
     }));
 }
 
+function listApprovedFolders(userId) {
+  return db
+    .prepare('SELECT id, folder_path AS path, label, created_at AS createdAt FROM approved_folders WHERE user_id = ? ORDER BY created_at ASC')
+    .all(userId);
+}
+
+function addApprovedFolder(userId, folderPath, label) {
+  const resolved = path.resolve(String(folderPath || '').trim());
+  const id = `fld-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const cleanLabel = String(label || path.basename(resolved) || resolved).trim();
+  const now = new Date().toISOString();
+  db.prepare(
+    'INSERT OR IGNORE INTO approved_folders (id, user_id, folder_path, label, created_at) VALUES (?, ?, ?, ?, ?)'
+  ).run(id, userId, resolved, cleanLabel, now);
+  logAudit(userId, 'files', `Approved local folder: ${resolved}`);
+  return listApprovedFolders(userId);
+}
+
+function removeApprovedFolder(userId, folderId) {
+  const row = db.prepare('SELECT folder_path FROM approved_folders WHERE id = ? AND user_id = ?').get(folderId, userId);
+  db.prepare('DELETE FROM approved_folders WHERE id = ? AND user_id = ?').run(folderId, userId);
+  if (row) logAudit(userId, 'files', `Revoked folder access: ${row.folder_path}`);
+  return listApprovedFolders(userId);
+}
+
 function listWorkspaceMembers(workspaceId) {
   return db
     .prepare('SELECT id, name, email, role, created_at AS createdAt FROM users WHERE workspace_id = ? ORDER BY created_at ASC')
@@ -552,6 +597,7 @@ function buildPublicState(user, settings, waStatus, enrichedInbox, threads) {
         hasGoogleOAuthConfig: Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET),
       },
     },
+    approvedFolders: listApprovedFolders(user.id),
     inbox: enrichedInbox,
     threads,
   };
@@ -587,5 +633,8 @@ module.exports = {
   upsertInboxItem,
   clearInboxChannel,
   getInboxItems,
+  listApprovedFolders,
+  addApprovedFolder,
+  removeApprovedFolder,
   buildPublicState,
 };

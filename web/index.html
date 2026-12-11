@@ -130,7 +130,7 @@
         <div class="quick-chips">
           <button class="chip" data-prompt="Summarize my latest synced WhatsApp messages and flag anything urgent.">Summarize live chats</button>
           <button class="chip" data-prompt="Who is waiting for a reply right now?">Who needs a reply?</button>
-          <button class="chip" data-prompt="Draft a short WhatsApp test message to my own number (+919074713467) saying 'Lumus live test working'.">Draft test message</button>
+          <button class="chip" data-prompt="Draft a quotation PDF for our top buyer and prepare a WhatsApp + Gmail delivery.">Draft quote PDF</button>
         </div>
         <form id="composerForm" class="composer glass-panel">
           <textarea
@@ -142,6 +142,38 @@
         </form>
       </footer>
     </main>
+
+    <!-- Right Glass Thread View Panel (Full WhatsApp / Gmail History Viewer) -->
+    <aside id="inspectorPanel" class="inspector glass-panel hidden">
+      <div class="inspector-header">
+        <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+          <button id="inspectorBackBtn" class="icon-btn hidden" title="Back to list">←</button>
+          <div style="min-width:0;">
+            <div id="inspectorTitle" class="inspector-title">Thread View</div>
+            <div id="inspectorSub" class="brand-sub"></div>
+          </div>
+        </div>
+        <button id="closeInspectorBtn" class="icon-btn" title="Close panel">✕</button>
+      </div>
+      <div id="inspectorBody" class="inspector-body"></div>
+      <div class="inspector-footer">
+        <input id="inspectorSubjectInput" type="text" class="glass-input hidden" style="margin-bottom:6px; font-size:12px;" placeholder="Subject: Re: ..." />
+        <div id="inspectorFilePill" class="attached-pill hidden">
+          <span id="inspectorFileName"></span>
+          <button id="inspectorClearFileBtn" type="button" class="icon-btn" style="width:20px;height:20px;font-size:10px;">✕</button>
+        </div>
+        <div class="inspector-reply-row">
+          <input id="inspectorFileInput" type="file" class="hidden" />
+          <button id="inspectorAttachBtn" type="button" class="icon-btn" title="Attach file (PDF, image, Excel, PPTX…)">📎</button>
+          <textarea id="inspectorReplyInput" class="inspector-textarea" rows="1" placeholder="Reply directly…"></textarea>
+          <button id="inspectorSendBtn" type="button" class="glass-btn accent">Send</button>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-top:6px;">
+          <span id="inspectorReplyStatus" class="muted small"></span>
+          <button id="inspectorReplyBtn" type="button" class="pill-btn">✨ Draft with Lumus</button>
+        </div>
+      </div>
+    </aside>
   </div>
 
   <!-- 1-Click Setup & Onboarding Modal -->
@@ -266,6 +298,29 @@
             <span id="saveFeedback" class="muted small"></span>
           </div>
         </form>
+        <!-- 4. Approved Local Folders (Sandboxed File & Admin Doc Engine) -->
+        <div class="setup-block">
+          <div class="setup-head">
+            <div>
+              <h3>4. Approved Local Folders</h3>
+              <p class="muted">Lumus can ONLY read/create PDFs, Excel sheets, and PPTX decks inside folders you explicitly approve here.</p>
+            </div>
+            <span id="modalFolderBadge" class="mono-badge">0 Folders</span>
+          </div>
+          <div id="approvedFoldersList" class="logs-box" style="max-height:110px;"></div>
+          <div class="row-actions">
+            <button id="browseFolderBtn" type="button" class="glass-btn accent">Choose Folder…</button>
+            <span id="folderFeedback" class="muted small"></span>
+          </div>
+          <details style="margin-top:4px;">
+            <summary class="muted small" style="cursor:pointer;">Or enter path manually</summary>
+            <div class="row-actions" style="margin-top:8px;">
+              <input id="folderPathInput" type="text" class="glass-input" placeholder="/home/yamin/Desktop/ExportDocs" />
+              <input id="folderLabelInput" type="text" class="glass-input" style="max-width:160px;" placeholder="Label (optional)" />
+              <button id="addFolderBtn" type="button" class="glass-btn">Add Path</button>
+            </div>
+          </details>
+        </div>
       </div>
     </div>
   </div>

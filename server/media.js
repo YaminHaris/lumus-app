@@ -17,6 +17,14 @@ function extractPdfText(pdfPath) {
   });
 }
 
+function isReadableOcr(text) {
+  if (!text || text.length < 12) return false;
+  const alnum = (text.match(/[a-zA-Z0-9]/g) || []).length;
+  const ratio = alnum / text.length;
+  const realWords = (text.match(/\b[a-zA-Z]{3,}\b/g) || []).length;
+  return ratio >= 0.55 && realWords >= 3;
+}
+
 function extractImageOcr(imagePath) {
   return new Promise((resolve) => {
     execFile('tesseract', [imagePath, 'stdout', '--psm', '6'], { timeout: 25000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout) => {
@@ -24,14 +32,18 @@ function extractImageOcr(imagePath) {
       const cleaned = String(stdout || '')
         .replace(/\s+/g, ' ')
         .trim();
-      resolve(cleaned && cleaned.length >= 4 ? cleaned.slice(0, 1200) : null);
+      resolve(isReadableOcr(cleaned) ? cleaned.slice(0, 1200) : null);
     });
   });
 }
 
 function transcribeAudio(audioPath) {
   return new Promise((resolve) => {
-    const pyBin = fs.existsSync(WHISPER_PYTHON) ? WHISPER_PYTHON : 'python3';
+    const pyBin = fs.existsSync(WHISPER_PYTHON)
+      ? WHISPER_PYTHON
+      : process.platform === 'win32'
+      ? 'python'
+      : 'python3';
     execFile(pyBin, [TRANSCRIBE_SCRIPT, audioPath], { timeout: 90000 }, (err, stdout) => {
       if (err) return resolve(null);
       try {

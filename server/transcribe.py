@@ -20,7 +20,7 @@ def transcribe_file(in_path: str):
         with wave.open(wav_path, "rb") as wf:
             audio = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
         model = WhisperModel("small", device="cpu", compute_type="int8")
-        segs, info = model.transcribe(audio, beam_size=3, task="transcribe")
+        segs, info = model.transcribe(audio, beam_size=1, task="transcribe")
         text = " ".join(s.text for s in segs).strip()
         print(json.dumps({
             "ok": True,

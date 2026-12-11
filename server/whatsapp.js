@@ -61,8 +61,24 @@ function formatTime(ts) {
   }
 }
 
+function unwrapMessageContent(rawMsg) {
+  let m = rawMsg?.message;
+  if (!m) return null;
+  for (let i = 0; i < 5; i++) {
+    if (m.deviceSentMessage?.message) m = m.deviceSentMessage.message;
+    else if (m.ephemeralMessage?.message) m = m.ephemeralMessage.message;
+    else if (m.viewOnceMessage?.message) m = m.viewOnceMessage.message;
+    else if (m.viewOnceMessageV2?.message) m = m.viewOnceMessageV2.message;
+    else if (m.viewOnceMessageV2Extension?.message) m = m.viewOnceMessageV2Extension.message;
+    else if (m.documentWithCaptionMessage?.message) m = m.documentWithCaptionMessage.message;
+    else if (m.editedMessage?.message) m = m.editedMessage.message;
+    else break;
+  }
+  return m;
+}
+
 function extractText(msg) {
-  const m = msg?.message;
+  const m = unwrapMessageContent(msg);
   if (!m) return '';
   return (
     m.conversation ||
@@ -79,8 +95,8 @@ function extractText(msg) {
 }
 
 async function processMediaAttachment(ctx, msg, jid, msgId, senderPrefix) {
-  if (!ctx.downloadMedia || !msg?.message) return;
-  const m = msg.message;
+  const m = unwrapMessageContent(msg);
+  if (!ctx.downloadMedia || !m) return;
   const isVoice = Boolean(m.audioMessage);
   const isPdf = Boolean(
     m.documentMessage &&
@@ -94,61 +110,120 @@ async function processMediaAttachment(ctx, msg, jid, msgId, senderPrefix) {
   try {
     const mediaDir = getMediaDir(ctx.userId);
     fs.mkdirSync(mediaDir, { recursive: true });
-    const buf = await ctx.downloadMedia(msg, 'buffer', {});
+    const wrappedForDownload = m === msg.message ? msg : { ...msg, message: m };
+    const buf = await ctx.downloadMedia(wrappedForDownload, 'buffer', {});
     if (!buf || buf.length === 0) return;
 
     const safeMsgId = String(msgId || Date.now()).replace(/[^a-zA-Z0-9_-]/g, '');
     let mediaType = '';
+    let mediaFile = '';
+    let fileName = '';
     let extractedLabel = '';
     let mediaText = '';
 
     if (isVoice) {
-      const p = path.join(mediaDir, `${safeMsgId}.ogg`);
+      mediaFile = `${safeMsgId}.ogg`;
+      mediaType = 'voice';
+      fileName = 'Voice Note.ogg';
+      const p = path.join(mediaDir, mediaFile);
       fs.writeFileSync(p, buf);
-      logAudit(ctx.userId, 'media', `Transcribing voice note from ${ctx.chats.get(jid)?.contact || jid}…`);
+
+      // Save playable audio file to SQLite IMMEDIATELY so <audio> player shows up in <1s
+      const chatImmediate = ctx.chats.get(jid);
+      if (chatImmediate) {
+        const entryImmediate = chatImmediate.messages.find((x) => x.id === msgId);
+        if (entryImmediate) {
+          entryImmediate.mediaType = 'voice';
+          entryImmediate.mediaFile = mediaFile;
+          entryImmediate.fileName = fileName;
+          entryImmediate.transcript = 'Transcribing voice note…';
+          entryImmediate.text = '';
+        }
+        chatImmediate.mediaType = 'voice';
+        upsertInboxItem(ctx.userId, chatImmediate);
+      }
+
+      logAudit(ctx.userId, 'media', `Saved voice note (${mediaFile}); transcribing…`);
       const res = await transcribeAudio(p);
       if (res?.text) {
-        mediaType = 'voice';
         mediaText = res.text;
         extractedLabel = `[Voice (${res.language}): "${res.text}"]`;
+        const chatAfter = ctx.chats.get(jid);
+        if (chatAfter) {
+          const entryAfter = chatAfter.messages.find((x) => x.id === msgId);
+          if (entryAfter) {
+            entryAfter.transcript = res.text;
+            entryAfter.language = res.language || '';
+            entryAfter.text = '';
+          }
+          const fromMe = Boolean(msg.key?.fromMe);
+          const formatted = fromMe ? `You: ${extractedLabel}` : `${senderPrefix}${extractedLabel}`;
+          chatAfter.mediaType = 'voice';
+          chatAfter.mediaText = mediaText;
+          chatAfter.lastMessage = formatted;
+          chatAfter.summary = formatted.slice(0, 140);
+          upsertInboxItem(ctx.userId, chatAfter);
+        }
+        logAudit(ctx.userId, 'media', `Transcribed voice note (${res.language}): "${res.text.slice(0, 80)}"`);
+      } else {
+        const chatAfter = ctx.chats.get(jid);
+        if (chatAfter) {
+          const entryAfter = chatAfter.messages.find((x) => x.id === msgId);
+          if (entryAfter) entryAfter.transcript = '(No speech detected)';
+          upsertInboxItem(ctx.userId, chatAfter);
+        }
       }
+      return;
     } else if (isPdf) {
-      const p = path.join(mediaDir, `${safeMsgId}.pdf`);
+      mediaFile = `${safeMsgId}.pdf`;
+      mediaType = 'pdf';
+      fileName = m.documentMessage.fileName || 'document.pdf';
+      const p = path.join(mediaDir, mediaFile);
       fs.writeFileSync(p, buf);
-      const fname = m.documentMessage.fileName || 'document.pdf';
-      logAudit(ctx.userId, 'media', `Extracting PDF text from ${fname}…`);
+      logAudit(ctx.userId, 'media', `Extracting PDF text from ${fileName}…`);
       const text = await extractPdfText(p);
       if (text) {
-        mediaType = 'pdf';
         mediaText = text;
-        extractedLabel = `[PDF: ${fname}] ${text.slice(0, 260)}`;
+        extractedLabel = `[PDF: ${fileName}] ${text.slice(0, 260)}`;
+      } else {
+        extractedLabel = `[PDF: ${fileName}]`;
       }
     } else if (isImage) {
-      const p = path.join(mediaDir, `${safeMsgId}.jpg`);
+      mediaFile = `${safeMsgId}.jpg`;
+      mediaType = 'image';
+      fileName = 'image.jpg';
+      const p = path.join(mediaDir, mediaFile);
       fs.writeFileSync(p, buf);
       const text = await extractImageOcr(p);
+      const caption = m.imageMessage.caption ? `${m.imageMessage.caption}` : '';
       if (text) {
-        mediaType = 'image';
         mediaText = text;
-        const caption = m.imageMessage.caption ? `${m.imageMessage.caption} | ` : '';
-        extractedLabel = `${caption}[Image OCR: "${text.slice(0, 220)}"]`;
       }
+      // Keep the visible bubble clean (caption only, never raw OCR gibberish)
+      extractedLabel = caption || '';
     }
 
-    if (!extractedLabel) return;
+    if (!mediaFile) return;
 
     const chat = ctx.chats.get(jid);
     if (chat) {
       const fromMe = Boolean(msg.key?.fromMe);
-      const formatted = fromMe ? `You: ${extractedLabel}` : `${senderPrefix}${extractedLabel}`;
+      const labelToShow = extractedLabel;
+      const previewSummary = extractedLabel || `[${mediaType === 'image' ? 'Image' : mediaType.toUpperCase()}]`;
+      const formatted = fromMe ? `You: ${previewSummary}` : `${senderPrefix}${previewSummary}`;
       const entry = chat.messages.find((x) => x.id === msgId);
-      if (entry) entry.text = extractedLabel;
+      if (entry) {
+        entry.text = labelToShow;
+        entry.mediaType = mediaType;
+        entry.mediaFile = mediaFile;
+        entry.fileName = fileName;
+      }
       chat.mediaType = mediaType;
       chat.mediaText = mediaText;
       chat.lastMessage = formatted;
       chat.summary = formatted.slice(0, 140);
       upsertInboxItem(ctx.userId, chat);
-      logAudit(ctx.userId, 'media', `Extracted ${mediaType} content (${mediaText.length} chars) from ${chat.contact}`);
+      logAudit(ctx.userId, 'media', `Saved ${mediaType} (${mediaFile}) from ${chat.contact}`);
     }
   } catch (err) {
     logAudit(ctx.userId, 'media', `Media extraction failed: ${err.message}`, 'ERROR');
@@ -201,8 +276,10 @@ function upsertMessage(ctx, msg) {
       sender: fromMe ? 'You' : msg.pushName || existing.contact,
       text,
       timestamp: formatTime(ts),
+      tsMs,
     });
-    if (existing.messages.length > 20) existing.messages = existing.messages.slice(-20);
+    existing.messages.sort((a, b) => (a.tsMs || 0) - (b.tsMs || 0));
+    if (existing.messages.length > 200) existing.messages = existing.messages.slice(-200);
   }
 
   ctx.chats.set(jid, existing);
@@ -221,7 +298,10 @@ function upsertMessage(ctx, msg) {
       .catch(() => {});
   }
 
-  if (ctx.sock && (msg?.message?.audioMessage || msg?.message?.documentMessage || msg?.message?.imageMessage)) {
+  // Only auto-download/transcribe media on live messages (not hundreds of old history messages at once)
+  const isRecentLive = Date.now() - tsMs < 10 * 60 * 1000;
+  const unwrapped = unwrapMessageContent(msg);
+  if (isRecentLive && ctx.sock && unwrapped && (unwrapped.audioMessage || unwrapped.documentMessage || unwrapped.imageMessage)) {
     processMediaAttachment(ctx, msg, jid, msgId, senderPrefix).catch(() => {});
   }
 }
@@ -500,6 +580,95 @@ async function sendWhatsAppMessage(userId, jidOrContact, text) {
   return { ok: true, jid };
 }
 
+const { resolveApprovedPath } = require('./workspace_files');
+
+const MIME_MAP = {
+  '.pdf': 'application/pdf',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.csv': 'text/csv',
+  '.txt': 'text/plain',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+};
+
+async function sendWhatsAppFile(userId, jidOrContact, filePath, caption = '') {
+  const ctx = getSessionCtx(userId);
+  if (!ctx.sock || ctx.state.status !== 'connected') {
+    throw new Error('WhatsApp is not connected. Scan the QR code in Setup first.');
+  }
+  const jid = resolveJid(ctx, jidOrContact);
+  if (!jid) {
+    throw new Error(`Could not resolve WhatsApp contact "${jidOrContact}".`);
+  }
+  const resolved = resolveApprovedPath(userId, filePath);
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`Attachment not found: ${resolved}`);
+  }
+  const ext = path.extname(resolved).toLowerCase();
+  const fileName = path.basename(resolved);
+  const mimetype = MIME_MAP[ext] || 'application/octet-stream';
+
+  await ctx.sock.sendMessage(jid, {
+    document: fs.readFileSync(resolved),
+    fileName,
+    mimetype,
+    caption: caption || undefined,
+  });
+
+  logAudit(userId, 'whatsapp', `Sent file "${fileName}" to ${jid}`);
+  return { ok: true, jid, fileName };
+}
+
+async function sendWhatsAppMediaBuffer(userId, jidOrContact, { buffer, fileName, mimeType, caption = '' }) {
+  const ctx = getSessionCtx(userId);
+  if (!ctx.sock || ctx.state.status !== 'connected') {
+    throw new Error('WhatsApp is not connected.');
+  }
+  const jid = resolveJid(ctx, jidOrContact);
+  if (!jid) throw new Error(`Could not resolve WhatsApp contact "${jidOrContact}".`);
+
+  const isImg = String(mimeType || '').startsWith('image/');
+  const payload = isImg
+    ? { image: buffer, caption: caption || undefined }
+    : { document: buffer, fileName: fileName || 'attachment', mimetype: mimeType || 'application/octet-stream', caption: caption || undefined };
+
+  await ctx.sock.sendMessage(jid, payload);
+
+  // Save sent media locally so it renders immediately in Thread View
+  const safeId = `sent-${Date.now()}`;
+  const ext = path.extname(fileName || '') || (isImg ? '.jpg' : '.bin');
+  const savedName = `${safeId}${ext}`;
+  const mediaDir = getMediaDir(userId);
+  fs.mkdirSync(mediaDir, { recursive: true });
+  fs.writeFileSync(path.join(mediaDir, savedName), buffer);
+
+  const existing = ctx.chats.get(jid);
+  if (existing) {
+    const label = caption || (isImg ? '' : `[File: ${fileName}]`);
+    existing.unread = false;
+    existing.lastMessage = `You: ${caption || `[${isImg ? 'Image' : fileName}]`}`;
+    existing.summary = existing.lastMessage.slice(0, 120);
+    existing.timestamp = 'Just now';
+    existing.updatedMs = Date.now();
+    existing.messages.push({
+      id: safeId,
+      fromMe: true,
+      sender: 'You',
+      text: label,
+      mediaType: isImg ? 'image' : ext.toLowerCase() === '.pdf' ? 'pdf' : 'file',
+      mediaFile: savedName,
+      fileName: fileName || savedName,
+      timestamp: 'Just now',
+    });
+    upsertInboxItem(userId, existing);
+  }
+  logAudit(userId, 'whatsapp', `Sent ${isImg ? 'image' : 'file'} "${fileName}" to ${jid}`);
+  return { ok: true, jid, fileName };
+}
+
 function getWhatsAppStatus(userId) {
   const ctx = getSessionCtx(userId);
   return {
@@ -522,6 +691,8 @@ module.exports = {
   waitForQR,
   disconnectWhatsApp,
   sendWhatsAppMessage,
+  sendWhatsAppFile,
+  sendWhatsAppMediaBuffer,
   getWhatsAppStatus,
   restoreSavedSessions,
 };

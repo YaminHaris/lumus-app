@@ -13,7 +13,11 @@ function getMasterKey() {
   if (cachedMasterKey) return cachedMasterKey;
 
   let hex = (process.env.LUMUS_MASTER_KEY || '').trim();
-  if (!hex || hex.length !== 64) {
+  const isValidHex = /^[0-9a-fA-F]{64}$/.test(hex);
+  if (!isValidHex) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('FATAL: LUMUS_MASTER_KEY (64-char hex) must be set in production .env');
+    }
     hex = crypto.randomBytes(32).toString('hex');
     process.env.LUMUS_MASTER_KEY = hex;
     try {
@@ -24,7 +28,7 @@ function getMasterKey() {
         fs.chmodSync(ENV_PATH, 0o600);
       }
     } catch {
-      // fallback to in-memory if filesystem read-only
+      // ignore
     }
   }
   cachedMasterKey = Buffer.from(hex, 'hex');
@@ -86,6 +90,10 @@ function generateToken(bytes = 32) {
   return crypto.randomBytes(bytes).toString('hex');
 }
 
+function hashSessionToken(token) {
+  return crypto.createHash('sha256').update(String(token || '')).digest('hex');
+}
+
 function parseCookies(cookieHeader) {
   const out = {};
   if (!cookieHeader) return out;
@@ -94,7 +102,12 @@ function parseCookies(cookieHeader) {
     if (idx === -1) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
   }
   return out;
 }
@@ -112,12 +125,12 @@ function maskSecret(val) {
  */
 function securityHeaders(_req, res, next) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self';"
+    "default-src 'self'; img-src 'self' data: https:; media-src 'self' blob:; frame-src 'self' blob:; object-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self';"
   );
   next();
 }
@@ -144,6 +157,36 @@ function authRateLimit(req, res, next) {
   next();
 }
 
+function isPrivateHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === 'localhost' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) return true;
+  if (/^192\.168\./.test(h)) return true;
+  const m172 = h.match(/^172\.(\d+)\./);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  if (/^(fc|fd|fe80)/i.test(h)) return true;
+  return false;
+}
+
+function csrfOriginGuard(req, res, next) {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+  const origin = req.headers.origin;
+  if (!origin) return next(); // non-browser / curl / same-origin form
+  const allowedHost = process.env.PUBLIC_BASE_URL
+    ? new URL(process.env.PUBLIC_BASE_URL).host
+    : req.get('host');
+  try {
+    const reqOriginHost = new URL(origin).host;
+    if (reqOriginHost !== allowedHost) {
+      return res.status(403).json({ ok: false, error: 'Cross-origin request blocked (CSRF protection).' });
+    }
+  } catch {
+    return res.status(403).json({ ok: false, error: 'Invalid Origin header.' });
+  }
+  next();
+}
+
 module.exports = {
   getMasterKey,
   encryptSecret,
@@ -151,8 +194,11 @@ module.exports = {
   hashPassword,
   verifyPassword,
   generateToken,
+  hashSessionToken,
   parseCookies,
   maskSecret,
   securityHeaders,
   authRateLimit,
+  isPrivateHost,
+  csrfOriginGuard,
 };

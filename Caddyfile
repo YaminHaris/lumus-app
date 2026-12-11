@@ -1,5 +1,12 @@
-# Replace with your real domain (e.g. app.lumus.in) before running on a VPS.
-# Caddy automatically provisions and renews Let's Encrypt HTTPS certificates.
+# Set LUMUS_DOMAIN=app.yourdomain.com in your VPS environment before running docker compose up.
 {$LUMUS_DOMAIN:localhost} {
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+    request_body {
+        max_size 22MB
+    }
     reverse_proxy lumus:4173
 }

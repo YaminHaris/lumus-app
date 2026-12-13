@@ -2,22 +2,41 @@ const fs = require('fs');
 const path = require('path');
 const QRCode = require('qrcode');
 const pino = require('pino');
-const { logAudit, upsertInboxItem, clearInboxChannel, getInboxItems } = require('./db');
+const {
+  logAudit,
+  upsertInboxItem,
+  clearInboxChannel,
+  getInboxItems,
+  listWhatsAppProfiles,
+  upsertWhatsAppProfile,
+  deleteWhatsAppProfile,
+} = require('./db');
 const { extractPdfText, extractImageOcr, transcribeAudio } = require('./media');
 
 const AUTH_BASE_DIR = path.join(__dirname, '..', 'data', 'wa-auth');
 const MEDIA_BASE_DIR = path.join(__dirname, '..', 'data', 'media');
 
-// Per-user isolated Baileys session registry: Map<userId, SessionCtx>
+// Per-(userId, profileId) isolated Baileys session registry: Map<sessionKey, SessionCtx>
 const sessions = new Map();
 
-function getAuthDir(userId) {
-  const safeId = String(userId).replace(/[^a-zA-Z0-9_-]/g, '');
-  return path.join(AUTH_BASE_DIR, safeId);
+function sanitizeId(v) {
+  return String(v || 'default').replace(/[^a-zA-Z0-9_-]/g, '') || 'default';
+}
+
+function sessionKey(userId, profileId = 'default') {
+  return `${userId}::${sanitizeId(profileId)}`;
+}
+
+function getAuthDir(userId, profileId = 'default') {
+  const safeUser = sanitizeId(userId);
+  const safeProf = sanitizeId(profileId);
+  return safeProf === 'default'
+    ? path.join(AUTH_BASE_DIR, safeUser)
+    : path.join(AUTH_BASE_DIR, `${safeUser}__${safeProf}`);
 }
 
 function getMediaDir(userId) {
-  const safeId = String(userId).replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeId = sanitizeId(userId);
   return path.join(MEDIA_BASE_DIR, safeId);
 }
 
@@ -27,14 +46,23 @@ const WA_MAX_PER_HOUR = Math.max(5, Number(process.env.WA_MAX_PER_HOUR || 60));
 const WA_MIN_DELAY_MS = Math.max(500, Number(process.env.WA_MIN_DELAY_MS || 2500));
 const WA_JITTER_MS = Math.max(0, Number(process.env.WA_JITTER_MS || 2000));
 
-function getSessionCtx(userId) {
-  if (!sessions.has(userId)) {
+function getSessionCtx(userId, profileId = 'default', label = null) {
+  const prof = sanitizeId(profileId);
+  const key = sessionKey(userId, prof);
+  if (!sessions.has(key)) {
     const existingChats = new Map();
-    for (const item of getInboxItems(userId, 100)) {
-      if (item.channel === 'whatsapp') existingChats.set(item.jid || item.id, item);
+    for (const item of getInboxItems(userId, 150)) {
+      if (item.channel === 'whatsapp') {
+        const itemProf = item.accountId || 'default';
+        if (itemProf === prof) existingChats.set(item.jid || item.id, item);
+      }
     }
-    sessions.set(userId, {
+    const dbProfiles = listWhatsAppProfiles(userId);
+    const dbMatch = dbProfiles.find((p) => p.id === prof);
+    sessions.set(key, {
       userId,
+      profileId: prof,
+      label: label || dbMatch?.label || (prof === 'default' ? 'Primary WhatsApp' : prof),
       sock: null,
       downloadMedia: null,
       starting: false,
@@ -47,9 +75,11 @@ function getSessionCtx(userId) {
       lidToJid: new Map(),
       chats: existingChats,
       state: {
+        id: prof,
+        label: label || dbMatch?.label || (prof === 'default' ? 'Primary WhatsApp' : prof),
         status: 'disconnected',
-        phone: null,
-        name: null,
+        phone: dbMatch?.phone || null,
+        name: dbMatch?.name || null,
         qrDataUrl: null,
         qrUpdatedAt: null,
         lastError: null,
@@ -58,8 +88,28 @@ function getSessionCtx(userId) {
         reconnectAttempts: 0,
       },
     });
+  } else if (label) {
+    const c = sessions.get(key);
+    c.label = label;
+    c.state.label = label;
   }
-  return sessions.get(userId);
+  return sessions.get(key);
+}
+
+function findSessionForSend(userId, jidOrContact, profileId = null) {
+  if (profileId) return getSessionCtx(userId, profileId);
+  // Check all connected sessions for this user to see which one owns this contact/JID
+  const userSessions = [];
+  for (const [k, ctx] of sessions.entries()) {
+    if (k.startsWith(`${userId}::`)) userSessions.push(ctx);
+  }
+  for (const ctx of userSessions) {
+    if (ctx.state.status === 'connected' && resolveJid(ctx, jidOrContact) && ctx.chats.has(resolveJid(ctx, jidOrContact))) {
+      return ctx;
+    }
+  }
+  const connected = userSessions.find((c) => c.state.status === 'connected');
+  return connected || getSessionCtx(userId, 'default');
 }
 
 function enqueueOutboundSend(ctx, fn) {
@@ -419,9 +469,10 @@ function upsertMessage(ctx, msg) {
   const senderPrefix = jid.endsWith('@g.us') && !fromMe && pushName ? `${pushName}: ` : '';
 
   const existing = ctx.chats.get(jid) || {
-    id: jid,
+    id: ctx.profileId === 'default' ? jid : `${ctx.profileId}::${jid}`,
     jid,
     channel: 'whatsapp',
+    accountId: ctx.profileId,
     contact: resolveDisplayName(ctx, jid, jid.endsWith('@g.us') ? '' : pushName),
     unread: !fromMe,
     timestamp: formatTime(ts),
@@ -484,16 +535,18 @@ function upsertMessage(ctx, msg) {
   }
 }
 
-async function startWhatsApp(userId) {
-  const ctx = getSessionCtx(userId);
-  if (ctx.starting) return getWhatsAppStatus(userId);
+async function startWhatsApp(userId, profileId = 'default', label = null) {
+  const prof = sanitizeId(profileId);
+  const ctx = getSessionCtx(userId, prof, label);
+  if (ctx.starting) return getWhatsAppStatus(userId, prof);
   if (ctx.sock && (ctx.state.status === 'connected' || ctx.state.status === 'qr_ready')) {
-    return getWhatsAppStatus(userId);
+    return getWhatsAppStatus(userId, prof);
   }
 
   ctx.starting = true;
   ctx.state.status = 'connecting';
   ctx.state.lastError = null;
+  upsertWhatsAppProfile(userId, { id: prof, label: ctx.label });
 
   try {
     const baileys = await import('@whiskeysockets/baileys');
@@ -501,7 +554,7 @@ async function startWhatsApp(userId) {
     const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, downloadMediaMessage } = baileys;
     ctx.downloadMedia = downloadMediaMessage;
 
-    const authDir = getAuthDir(userId);
+    const authDir = getAuthDir(userId, prof);
     fs.mkdirSync(authDir, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
     let version;
@@ -555,7 +608,8 @@ async function startWhatsApp(userId) {
         ctx.state.lastSync = new Date().toISOString();
         ctx.state.lastError = null;
         ctx.state.reconnectAttempts = 0;
-        logAudit(userId, 'whatsapp', `Connected as +${ctx.state.phone} (${ctx.chats.size} cached chats)`);
+        upsertWhatsAppProfile(userId, { id: prof, label: ctx.label, phone: ctx.state.phone || '', name: ctx.state.name || '' });
+        logAudit(userId, 'whatsapp', `[${ctx.label}] Connected as +${ctx.state.phone} (${ctx.chats.size} cached chats)`);
 
         sock
           .groupFetchAllParticipating()
@@ -599,15 +653,15 @@ async function startWhatsApp(userId) {
             reconnectAttempts: 0,
           };
           ctx.chats.clear();
-          clearInboxChannel(userId, 'whatsapp');
+          clearInboxChannel(userId, 'whatsapp', prof);
           fs.rmSync(authDir, { recursive: true, force: true });
-          logAudit(userId, 'whatsapp', 'Logged out from phone; cleared auth & inbox', 'WARN');
+          logAudit(userId, 'whatsapp', `[${ctx.label}] Logged out from phone; cleared auth & inbox`, 'WARN');
         } else if (replaced) {
           ctx.reconnectAttempts = 0;
           ctx.state.status = 'disconnected';
           ctx.state.reconnectAttempts = 0;
           ctx.state.lastError = 'WhatsApp session replaced by another device — reconnect in Setup if needed.';
-          logAudit(userId, 'whatsapp', 'Connection replaced by another session; paused auto-reconnect', 'WARN');
+          logAudit(userId, 'whatsapp', `[${ctx.label}] Connection replaced by another session; paused auto-reconnect`, 'WARN');
         } else {
           ctx.reconnectAttempts += 1;
           ctx.state.reconnectAttempts = ctx.reconnectAttempts;
@@ -616,10 +670,10 @@ async function startWhatsApp(userId) {
           const jitter = Math.floor(Math.random() * 1500);
           const delayMs = baseDelay + jitter;
           ctx.state.lastError = `${lastDisconnect?.error?.message || 'Disconnected'} — auto-reconnecting in ${Math.round(delayMs / 1000)}s (attempt #${ctx.reconnectAttempts})`;
-          logAudit(userId, 'whatsapp', `Disconnected (code ${statusCode || 'unknown'}); scheduling backoff reconnect #${ctx.reconnectAttempts} in ${delayMs}ms`, 'WARN');
+          logAudit(userId, 'whatsapp', `[${ctx.label}] Disconnected (code ${statusCode || 'unknown'}); backoff reconnect #${ctx.reconnectAttempts} in ${delayMs}ms`, 'WARN');
           ctx.reconnectTimer = setTimeout(() => {
             ctx.reconnectTimer = null;
-            startWhatsApp(userId).catch(() => {});
+            startWhatsApp(userId, prof).catch(() => {});
           }, delayMs);
         }
       }
@@ -700,24 +754,26 @@ async function startWhatsApp(userId) {
     ctx.starting = false;
   }
 
-  return getWhatsAppStatus(userId);
+  return getWhatsAppStatus(userId, prof);
 }
 
-async function waitForQR(userId, timeoutMs = 15000) {
-  await startWhatsApp(userId);
+async function waitForQR(userId, timeoutMs = 15000, profileId = 'default', label = null) {
+  const prof = sanitizeId(profileId);
+  await startWhatsApp(userId, prof, label);
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    const st = getWhatsAppStatus(userId);
-    if (st.status === 'qr_ready' && st.qrDataUrl) return st;
-    if (st.status === 'connected') return st;
-    if (st.status === 'disconnected' && st.lastError) return st;
+    const ctx = getSessionCtx(userId, prof);
+    if (ctx.state.status === 'qr_ready' && ctx.state.qrDataUrl) return getWhatsAppStatus(userId, prof);
+    if (ctx.state.status === 'connected') return getWhatsAppStatus(userId, prof);
+    if (ctx.state.status === 'disconnected' && ctx.state.lastError) return getWhatsAppStatus(userId, prof);
     await new Promise((r) => setTimeout(r, 300));
   }
-  return getWhatsAppStatus(userId);
+  return getWhatsAppStatus(userId, prof);
 }
 
-async function disconnectWhatsApp(userId) {
-  const ctx = getSessionCtx(userId);
+async function disconnectWhatsApp(userId, profileId = 'default') {
+  const prof = sanitizeId(profileId);
+  const ctx = getSessionCtx(userId, prof);
   if (ctx.reconnectTimer) {
     clearTimeout(ctx.reconnectTimer);
     ctx.reconnectTimer = null;
@@ -732,18 +788,27 @@ async function disconnectWhatsApp(userId) {
     ctx.sock = null;
     ctx.starting = false;
     ctx.chats.clear();
-    clearInboxChannel(userId, 'whatsapp');
-    fs.rmSync(getAuthDir(userId), { recursive: true, force: true });
-    ctx.state = {
-      status: 'disconnected',
-      phone: null,
-      name: null,
-      qrDataUrl: null,
-      qrUpdatedAt: null,
-      lastError: null,
-      lastSync: null,
-    };
-    logAudit(userId, 'whatsapp', 'Disconnected and unlinked WhatsApp session');
+    clearInboxChannel(userId, 'whatsapp', prof);
+    fs.rmSync(getAuthDir(userId, prof), { recursive: true, force: true });
+    if (prof !== 'default') {
+      deleteWhatsAppProfile(userId, prof);
+      sessions.delete(sessionKey(userId, prof));
+    } else {
+      ctx.state = {
+        id: 'default',
+        label: ctx.label,
+        status: 'disconnected',
+        phone: null,
+        name: null,
+        qrDataUrl: null,
+        qrUpdatedAt: null,
+        lastError: null,
+        lastSync: null,
+        lastDisconnectedAt: null,
+        reconnectAttempts: 0,
+      };
+    }
+    logAudit(userId, 'whatsapp', `[${ctx.label}] Disconnected and unlinked WhatsApp session`);
   }
   return getWhatsAppStatus(userId);
 }
@@ -775,14 +840,14 @@ function resolveJid(ctx, target) {
 async function ensureConnected(userId, ctx, timeoutMs = 12000) {
   if (ctx.sock && ctx.state.status === 'connected') return;
 
-  const hasCreds = fs.existsSync(path.join(getAuthDir(userId), 'creds.json'));
+  const hasCreds = fs.existsSync(path.join(getAuthDir(userId, ctx.profileId), 'creds.json'));
   const inProgress = ctx.starting || ctx.state.status === 'connecting' || ctx.state.status === 'reconnecting';
   if (!hasCreds && !inProgress) {
     throw new Error('WhatsApp is not connected. Scan the QR code in Setup first.');
   }
 
   if (!inProgress && hasCreds) {
-    startWhatsApp(userId).catch(() => {});
+    startWhatsApp(userId, ctx.profileId).catch(() => {});
   }
 
   const deadline = Date.now() + timeoutMs;
@@ -822,8 +887,8 @@ async function sendWithRetry(userId, ctx, jid, payload) {
   });
 }
 
-async function sendWhatsAppMessage(userId, jidOrContact, text) {
-  const ctx = getSessionCtx(userId);
+async function sendWhatsAppMessage(userId, jidOrContact, text, profileId = null) {
+  const ctx = findSessionForSend(userId, jidOrContact, profileId);
   await ensureConnected(userId, ctx);
   const jid = resolveJid(ctx, jidOrContact);
   if (!jid) {
@@ -872,8 +937,8 @@ const MIME_MAP = {
   '.jpeg': 'image/jpeg',
 };
 
-async function sendWhatsAppFile(userId, jidOrContact, filePath, caption = '') {
-  const ctx = getSessionCtx(userId);
+async function sendWhatsAppFile(userId, jidOrContact, filePath, caption = '', profileId = null) {
+  const ctx = findSessionForSend(userId, jidOrContact, profileId);
   await ensureConnected(userId, ctx);
   const jid = resolveJid(ctx, jidOrContact);
   if (!jid) {
@@ -898,8 +963,8 @@ async function sendWhatsAppFile(userId, jidOrContact, filePath, caption = '') {
   return { ok: true, jid, fileName };
 }
 
-async function sendWhatsAppMediaBuffer(userId, jidOrContact, { buffer, fileName, mimeType, caption = '' }) {
-  const ctx = getSessionCtx(userId);
+async function sendWhatsAppMediaBuffer(userId, jidOrContact, { buffer, fileName, mimeType, caption = '' }, profileId = null) {
+  const ctx = findSessionForSend(userId, jidOrContact, profileId);
   await ensureConnected(userId, ctx);
   const jid = resolveJid(ctx, jidOrContact);
   if (!jid) throw new Error(`Could not resolve WhatsApp contact "${jidOrContact}".`);
@@ -943,19 +1008,46 @@ async function sendWhatsAppMediaBuffer(userId, jidOrContact, { buffer, fileName,
   return { ok: true, jid, fileName };
 }
 
-function getWhatsAppStatus(userId) {
-  const ctx = getSessionCtx(userId);
+function getWhatsAppStatus(userId, activeProfileId = null) {
+  const dbProfiles = listWhatsAppProfiles(userId);
+  const profileIds = new Set(['default', ...dbProfiles.map((p) => p.id)]);
+  for (const k of sessions.keys()) {
+    if (k.startsWith(`${userId}::`)) profileIds.add(k.split('::')[1]);
+  }
+  const profiles = [];
+  for (const pid of profileIds) {
+    const c = getSessionCtx(userId, pid);
+    profiles.push({
+      ...c.state,
+      id: pid,
+      label: c.label,
+      mode: 'live-baileys',
+      chatCount: c.chats.size,
+    });
+  }
+  const target =
+    (activeProfileId && profiles.find((p) => p.id === sanitizeId(activeProfileId))) ||
+    profiles.find((p) => p.status === 'qr_ready') ||
+    profiles.find((p) => p.status === 'connected') ||
+    profiles[0];
+  const connectedCount = profiles.filter((p) => p.status === 'connected').length;
+  const totalChats = profiles.reduce((s, p) => s + (p.chatCount || 0), 0);
   return {
-    ...ctx.state,
-    mode: 'live-baileys',
-    chatCount: ctx.chats.size,
+    ...target,
+    connectedCount,
+    chatCount: totalChats,
+    profiles,
   };
 }
 
 function restoreSavedSessions(userIds) {
   for (const uid of userIds) {
-    if (fs.existsSync(path.join(getAuthDir(uid), 'creds.json'))) {
-      startWhatsApp(uid).catch(() => {});
+    const dbProfiles = listWhatsAppProfiles(uid);
+    const ids = new Set(['default', ...dbProfiles.map((p) => p.id)]);
+    for (const pid of ids) {
+      if (fs.existsSync(path.join(getAuthDir(uid, pid), 'creds.json'))) {
+        startWhatsApp(uid, pid).catch(() => {});
+      }
     }
   }
 }

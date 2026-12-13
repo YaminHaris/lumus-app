@@ -127,11 +127,51 @@ db.exec(`
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   );
 
+  CREATE TABLE IF NOT EXISTS email_accounts (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    auth_mode TEXT NOT NULL DEFAULT 'imap',
+    provider TEXT NOT NULL DEFAULT 'gmail',
+    address TEXT NOT NULL,
+    password_enc TEXT NOT NULL DEFAULT '',
+    imap_host TEXT NOT NULL DEFAULT 'imap.gmail.com',
+    imap_port INTEGER NOT NULL DEFAULT 993,
+    smtp_host TEXT NOT NULL DEFAULT 'smtp.gmail.com',
+    smtp_port INTEGER NOT NULL DEFAULT 465,
+    oauth_access_enc TEXT NOT NULL DEFAULT '',
+    oauth_refresh_enc TEXT NOT NULL DEFAULT '',
+    oauth_expiry_ms INTEGER NOT NULL DEFAULT 0,
+    last_sync TEXT,
+    email_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE(user_id, address),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS whatsapp_profiles (
+    id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT 'Primary WhatsApp',
+    phone TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, id),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
   CREATE INDEX IF NOT EXISTS idx_inbox_user_updated ON inbox_items(user_id, updated_ms DESC);
   CREATE INDEX IF NOT EXISTS idx_threads_user_updated ON threads(user_id, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, created_at ASC);
   CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(user_id, id DESC);
 `);
+
+// Safe column migration for multi-account inbox tagging
+try {
+  db.exec("ALTER TABLE inbox_items ADD COLUMN account_id TEXT NOT NULL DEFAULT ''");
+} catch {
+  // column already exists
+}
 
 const DEFAULT_MEMORY = `# Lumus Workspace Memory
 
@@ -467,8 +507,8 @@ function updateMessageAction(userId, threadId, messageId, proposedAction) {
 function upsertInboxItem(userId, item) {
   db.prepare(
     `INSERT INTO inbox_items
-     (user_id, id, channel, contact, email, subject, jid, unread, timestamp_label, summary, last_message, media_type, media_text, messages_json, updated_ms)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     (user_id, id, channel, contact, email, subject, jid, unread, timestamp_label, summary, last_message, media_type, media_text, messages_json, updated_ms, account_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(user_id, id) DO UPDATE SET
        contact = excluded.contact,
        email = excluded.email,
@@ -481,7 +521,8 @@ function upsertInboxItem(userId, item) {
        media_type = excluded.media_type,
        media_text = excluded.media_text,
        messages_json = excluded.messages_json,
-       updated_ms = excluded.updated_ms`
+       updated_ms = excluded.updated_ms,
+       account_id = excluded.account_id`
   ).run(
     userId,
     item.id,
@@ -497,12 +538,17 @@ function upsertInboxItem(userId, item) {
     item.mediaType || '',
     item.mediaText || '',
     JSON.stringify(item.messages || []),
-    Number(item.updatedMs || Date.now())
+    Number(item.updatedMs || Date.now()),
+    item.accountId || ''
   );
 }
 
-function clearInboxChannel(userId, channel) {
-  db.prepare('DELETE FROM inbox_items WHERE user_id = ? AND channel = ?').run(userId, channel);
+function clearInboxChannel(userId, channel, accountId = null) {
+  if (accountId) {
+    db.prepare('DELETE FROM inbox_items WHERE user_id = ? AND channel = ? AND account_id = ?').run(userId, channel, accountId);
+  } else {
+    db.prepare('DELETE FROM inbox_items WHERE user_id = ? AND channel = ?').run(userId, channel);
+  }
 }
 
 function getInboxItems(userId, limit = 50) {
@@ -512,6 +558,7 @@ function getInboxItems(userId, limit = 50) {
     .map((r) => ({
       id: r.id,
       channel: r.channel,
+      accountId: r.account_id || '',
       contact: r.contact,
       email: r.email,
       subject: r.subject,
@@ -558,8 +605,177 @@ function listWorkspaceMembers(workspaceId) {
     .all(workspaceId);
 }
 
+// --- Multi-Email Accounts ---
+
+function hydrateEmailAccount(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    userId: row.user_id,
+    label: row.label || row.address,
+    authMode: row.auth_mode || 'imap',
+    provider: row.provider || 'gmail',
+    address: row.address,
+    password: decryptSecret(row.password_enc),
+    imapHost: row.imap_host,
+    imapPort: row.imap_port,
+    smtpHost: row.smtp_host,
+    smtpPort: row.smtp_port,
+    googleOAuth: {
+      accessToken: decryptSecret(row.oauth_access_enc),
+      refreshToken: decryptSecret(row.oauth_refresh_enc),
+      expiryMs: row.oauth_expiry_ms || 0,
+    },
+    lastSync: row.last_sync,
+    emailCount: row.email_count || 0,
+    createdAt: row.created_at,
+  };
+}
+
+function listEmailAccounts(userId) {
+  let rows = db.prepare('SELECT * FROM email_accounts WHERE user_id = ? ORDER BY created_at ASC').all(userId);
+  // One-time auto-migration from legacy single-email user_settings
+  if (rows.length === 0) {
+    const legacy = getUserSettings(userId).email;
+    if (legacy && legacy.status === 'connected' && legacy.address) {
+      upsertEmailAccount(userId, {
+        label: legacy.address,
+        authMode: legacy.authMode,
+        provider: legacy.provider,
+        address: legacy.address,
+        password: legacy.password,
+        imapHost: legacy.imapHost,
+        imapPort: legacy.imapPort,
+        smtpHost: legacy.smtpHost,
+        smtpPort: legacy.smtpPort,
+        googleOAuth: legacy.googleOAuth,
+        lastSync: legacy.lastSync,
+        emailCount: legacy.emailCount,
+      });
+      rows = db.prepare('SELECT * FROM email_accounts WHERE user_id = ? ORDER BY created_at ASC').all(userId);
+    }
+  }
+  return rows.map(hydrateEmailAccount);
+}
+
+function getEmailAccount(userId, accountId) {
+  if (!accountId) return listEmailAccounts(userId)[0] || null;
+  const row = db.prepare('SELECT * FROM email_accounts WHERE user_id = ? AND id = ?').get(userId, accountId);
+  return hydrateEmailAccount(row) || listEmailAccounts(userId)[0] || null;
+}
+
+function upsertEmailAccount(userId, acct) {
+  const addr = String(acct.address || '').trim().toLowerCase();
+  if (!addr) throw new Error('Email address is required.');
+  const existing = db.prepare('SELECT * FROM email_accounts WHERE user_id = ? AND address = ?').get(userId, addr);
+  const id = existing ? existing.id : (acct.id || `em-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  const now = new Date().toISOString();
+  const prevPass = existing ? decryptSecret(existing.password_enc) : '';
+  const prevAccess = existing ? decryptSecret(existing.oauth_access_enc) : '';
+  const prevRefresh = existing ? decryptSecret(existing.oauth_refresh_enc) : '';
+
+  const passEnc = encryptSecret(acct.password !== undefined ? acct.password : prevPass);
+  const accEnc = encryptSecret(acct.googleOAuth?.accessToken || prevAccess);
+  const refEnc = encryptSecret(acct.googleOAuth?.refreshToken || prevRefresh);
+  const expMs = acct.googleOAuth?.expiryMs || existing?.oauth_expiry_ms || 0;
+
+  db.prepare(`
+    INSERT INTO email_accounts (
+      id, user_id, label, auth_mode, provider, address, password_enc,
+      imap_host, imap_port, smtp_host, smtp_port,
+      oauth_access_enc, oauth_refresh_enc, oauth_expiry_ms,
+      last_sync, email_count, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user_id, address) DO UPDATE SET
+      label = excluded.label,
+      auth_mode = excluded.auth_mode,
+      provider = excluded.provider,
+      password_enc = excluded.password_enc,
+      imap_host = excluded.imap_host,
+      imap_port = excluded.imap_port,
+      smtp_host = excluded.smtp_host,
+      smtp_port = excluded.smtp_port,
+      oauth_access_enc = excluded.oauth_access_enc,
+      oauth_refresh_enc = excluded.oauth_refresh_enc,
+      oauth_expiry_ms = excluded.oauth_expiry_ms,
+      last_sync = excluded.last_sync,
+      email_count = excluded.email_count
+  `).run(
+    id,
+    userId,
+    acct.label || addr,
+    acct.authMode || existing?.auth_mode || 'imap',
+    acct.provider || existing?.provider || 'gmail',
+    addr,
+    passEnc,
+    acct.imapHost || existing?.imap_host || 'imap.gmail.com',
+    Number(acct.imapPort || existing?.imap_port || 993),
+    acct.smtpHost || existing?.smtp_host || 'smtp.gmail.com',
+    Number(acct.smtpPort || existing?.smtp_port || 465),
+    accEnc,
+    refEnc,
+    expMs,
+    acct.lastSync || existing?.last_sync || now,
+    acct.emailCount !== undefined ? acct.emailCount : (existing?.email_count || 0),
+    existing?.created_at || now
+  );
+  return getEmailAccount(userId, id);
+}
+
+function deleteEmailAccount(userId, accountId) {
+  if (accountId) {
+    db.prepare('DELETE FROM email_accounts WHERE user_id = ? AND id = ?').run(userId, accountId);
+    db.prepare('DELETE FROM inbox_items WHERE user_id = ? AND channel = ? AND account_id = ?').run(userId, 'email', accountId);
+  } else {
+    db.prepare('DELETE FROM email_accounts WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM inbox_items WHERE user_id = ? AND channel = ?').run(userId, 'email');
+  }
+}
+
+// --- Multi-WhatsApp Profiles ---
+
+function listWhatsAppProfiles(userId) {
+  return db
+    .prepare('SELECT id, label, phone, name, created_at AS createdAt FROM whatsapp_profiles WHERE user_id = ? ORDER BY created_at ASC')
+    .all(userId);
+}
+
+function upsertWhatsAppProfile(userId, { id = 'default', label = 'Primary WhatsApp', phone = '', name = '' }) {
+  const now = new Date().toISOString();
+  db.prepare(`
+    INSERT INTO whatsapp_profiles (id, user_id, label, phone, name, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user_id, id) DO UPDATE SET
+      label = COALESCE(NULLIF(excluded.label, ''), whatsapp_profiles.label),
+      phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE whatsapp_profiles.phone END,
+      name = CASE WHEN excluded.name != '' THEN excluded.name ELSE whatsapp_profiles.name END
+  `).run(id, userId, label || 'Primary WhatsApp', phone || '', name || '', now);
+  return listWhatsAppProfiles(userId);
+}
+
+function deleteWhatsAppProfile(userId, profileId) {
+  db.prepare('DELETE FROM whatsapp_profiles WHERE user_id = ? AND id = ?').run(userId, profileId);
+  db.prepare('DELETE FROM inbox_items WHERE user_id = ? AND channel = ? AND account_id = ?').run(userId, 'whatsapp', profileId);
+}
+
 function buildPublicState(user, settings, waStatus, enrichedInbox, threads) {
   const em = settings.email;
+  const emailAccounts = listEmailAccounts(user.id).map((a) => ({
+    id: a.id,
+    label: a.label,
+    address: a.address,
+    provider: a.provider,
+    authMode: a.authMode,
+    imapHost: a.imapHost,
+    lastSync: a.lastSync,
+    emailCount: a.emailCount,
+  }));
+  const totalEmails = emailAccounts.reduce((s, a) => s + (a.emailCount || 0), 0);
+  const primaryEmail = emailAccounts[0] || null;
+  const hasGoogleOAuth = Boolean(
+    (process.env.GOOGLE_CLIENT_ID || process.env.LUMUS_DEFAULT_GOOGLE_CLIENT_ID) &&
+    (process.env.GOOGLE_CLIENT_SECRET || process.env.LUMUS_DEFAULT_GOOGLE_CLIENT_SECRET)
+  );
   return {
     user: {
       id: user.id,
@@ -581,20 +797,21 @@ function buildPublicState(user, settings, waStatus, enrichedInbox, threads) {
       provider: settings.llm.provider,
       model: settings.llm.model,
       baseUrl: settings.llm.baseUrl,
-      hasKey: Boolean(settings.llm.apiKey) || settings.llm.provider === 'ollama' || settings.llm.provider === 'agy',
+      hasKey: Boolean(settings.llm.apiKey) || settings.llm.provider === 'ollama' || settings.llm.provider === 'agy' || Boolean(process.env.LUMUS_PROXY_URL),
       maskedKey: maskSecret(settings.llm.apiKey),
     },
     connections: {
       whatsapp: waStatus,
       email: {
-        status: em.status,
-        authMode: em.authMode,
-        provider: em.provider,
-        address: em.address,
-        imapHost: em.imapHost,
-        lastSync: em.lastSync,
-        emailCount: em.emailCount,
-        hasGoogleOAuthConfig: Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET),
+        status: emailAccounts.length > 0 ? 'connected' : em.status,
+        authMode: primaryEmail?.authMode || em.authMode,
+        provider: primaryEmail?.provider || em.provider,
+        address: primaryEmail?.address || em.address,
+        imapHost: primaryEmail?.imapHost || em.imapHost,
+        lastSync: primaryEmail?.lastSync || em.lastSync,
+        emailCount: emailAccounts.length > 0 ? totalEmails : em.emailCount,
+        accounts: emailAccounts,
+        hasGoogleOAuthConfig: hasGoogleOAuth,
       },
     },
     approvedFolders: listApprovedFolders(user.id),
@@ -636,5 +853,12 @@ module.exports = {
   listApprovedFolders,
   addApprovedFolder,
   removeApprovedFolder,
+  listEmailAccounts,
+  getEmailAccount,
+  upsertEmailAccount,
+  deleteEmailAccount,
+  listWhatsAppProfiles,
+  upsertWhatsAppProfile,
+  deleteWhatsAppProfile,
   buildPublicState,
 };

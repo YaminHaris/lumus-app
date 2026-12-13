@@ -53,6 +53,10 @@ const {
   listApprovedFolders,
   addApprovedFolder,
   removeApprovedFolder,
+  listEmailAccounts,
+  getEmailAccount,
+  upsertEmailAccount,
+  deleteEmailAccount,
   buildPublicState,
 } = require('./db');
 const { enrichInbox } = require('./triage');
@@ -414,9 +418,15 @@ app.post('/api/settings/llm', requireAuth, (req, res) => {
 
 app.post('/api/whatsapp/qr', requireAuth, async (req, res) => {
   try {
-    const waStatus = await waitForQR(req.user.id, 15000);
+    const body = req.body || {};
+    const profileId = body.newProfile
+      ? `wa-${Date.now().toString(36)}`
+      : (body.profileId || 'default');
+    const label = body.label ? String(body.label).trim().slice(0, 40) : null;
+    const waStatus = await waitForQR(req.user.id, 15000, profileId, label);
     res.json({
       ok: true,
+      profileId: waStatus.id || profileId,
       qrDataUrl: waStatus.qrDataUrl,
       status: waStatus.status,
       error: waStatus.lastError,
@@ -428,15 +438,17 @@ app.post('/api/whatsapp/qr', requireAuth, async (req, res) => {
 });
 
 app.get('/api/whatsapp/status', requireAuth, (req, res) => {
-  res.json({ ok: true, whatsapp: getWhatsAppStatus(req.user.id), state: buildSnapshot(req.user) });
+  const pid = req.query?.profileId ? String(req.query.profileId) : null;
+  res.json({ ok: true, whatsapp: getWhatsAppStatus(req.user.id, pid), state: buildSnapshot(req.user) });
 });
 
 app.post('/api/whatsapp/disconnect', requireAuth, async (req, res) => {
-  await disconnectWhatsApp(req.user.id);
+  const profileId = req.body?.profileId || 'default';
+  await disconnectWhatsApp(req.user.id, profileId);
   res.json({ ok: true, state: buildSnapshot(req.user) });
 });
 
-// --- Per-User Email (Google OAuth + IMAP Fallback) ---
+// --- Per-User Multi-Email (Google OAuth + IMAP Fallback) ---
 
 function getGoogleRedirectUri(req) {
   const base = (process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
@@ -469,15 +481,27 @@ app.get('/api/email/oauth/google/callback', requireAuth, async (req, res) => {
     const userId = req.user.id;
     const tokens = await exchangeCodeForTokens(String(code), getGoogleRedirectUri(req));
     const emailAddr = await fetchGoogleUserEmail(tokens.accessToken);
-    const current = getUserSettings(userId).email;
+    const existingAcct = listEmailAccounts(userId).find((a) => a.address.toLowerCase() === emailAddr.toLowerCase());
 
     const mergedTokens = {
       accessToken: tokens.accessToken,
-      refreshToken: tokens.refreshToken || current.googleOAuth.refreshToken || '',
+      refreshToken: tokens.refreshToken || existingAcct?.googleOAuth?.refreshToken || '',
       expiryMs: tokens.expiryMs,
     };
 
-    const fetched = await syncGmailOAuth(userId, mergedTokens, 15);
+    const acct = upsertEmailAccount(userId, {
+      label: emailAddr,
+      authMode: 'google_oauth',
+      provider: 'gmail',
+      address: emailAddr,
+      googleOAuth: mergedTokens,
+      lastSync: new Date().toISOString(),
+    });
+    const fetched = await syncGmailOAuth(userId, mergedTokens, 15, acct.id);
+    upsertEmailAccount(userId, { ...acct, lastSync: new Date().toISOString(), emailCount: fetched.length });
+
+    // Keep legacy user_settings synced with primary account
+    const current = getUserSettings(userId).email;
     saveUserEmailSettings(userId, {
       ...current,
       status: 'connected',
@@ -500,9 +524,9 @@ app.post('/api/email/connect', requireAuth, async (req, res) => {
   const current = getUserSettings(req.user.id).email;
   const body = req.body || {};
   const nextCfg = resolveMailConfig({
-    provider: body.provider || current.provider || 'zoho',
-    address: body.address || current.address,
-    password: body.password || current.password,
+    provider: body.provider || 'zoho',
+    address: body.address,
+    password: body.password,
     imapHost: body.imapHost,
     imapPort: body.imapPort,
     smtpHost: body.smtpHost,
@@ -510,7 +534,14 @@ app.post('/api/email/connect', requireAuth, async (req, res) => {
   });
 
   try {
-    const fetched = await syncEmailsImap(req.user.id, nextCfg, 15);
+    const acct = upsertEmailAccount(req.user.id, {
+      ...nextCfg,
+      label: body.label || nextCfg.address,
+      authMode: 'imap',
+      lastSync: new Date().toISOString(),
+    });
+    const fetched = await syncEmailsImap(req.user.id, nextCfg, 15, acct.id);
+    upsertEmailAccount(req.user.id, { ...acct, lastSync: new Date().toISOString(), emailCount: fetched.length });
     saveUserEmailSettings(req.user.id, {
       ...current,
       ...nextCfg,
@@ -526,43 +557,48 @@ app.post('/api/email/connect', requireAuth, async (req, res) => {
 });
 
 app.post('/api/email/sync', requireAuth, async (req, res) => {
-  const em = getUserSettings(req.user.id).email;
-  if (em.status !== 'connected') {
-    return res.status(400).json({ ok: false, error: 'Email is not connected.' });
+  const targetId = req.body?.accountId || null;
+  const accounts = targetId ? [getEmailAccount(req.user.id, targetId)].filter(Boolean) : listEmailAccounts(req.user.id);
+  if (accounts.length === 0) {
+    return res.status(400).json({ ok: false, error: 'No email accounts connected.' });
   }
   try {
-    const fetched =
-      em.authMode === 'google_oauth'
-        ? await syncGmailOAuth(req.user.id, em.googleOAuth, 15)
-        : await syncEmailsImap(req.user.id, em, 15);
-    saveUserEmailSettings(req.user.id, {
-      ...em,
-      lastSync: new Date().toISOString(),
-      emailCount: fetched.length,
-    });
-    res.json({ ok: true, synced: fetched.length, state: buildSnapshot(req.user) });
+    let totalSynced = 0;
+    for (const acct of accounts) {
+      const fetched =
+        acct.authMode === 'google_oauth'
+          ? await syncGmailOAuth(req.user.id, acct.googleOAuth, 15, acct.id)
+          : await syncEmailsImap(req.user.id, acct, 15, acct.id);
+      upsertEmailAccount(req.user.id, { ...acct, lastSync: new Date().toISOString(), emailCount: fetched.length });
+      totalSynced += fetched.length;
+    }
+    res.json({ ok: true, synced: totalSynced, state: buildSnapshot(req.user) });
   } catch (err) {
     res.status(400).json({ ok: false, error: err.message, state: buildSnapshot(req.user) });
   }
 });
 
 app.post('/api/email/disconnect', requireAuth, (req, res) => {
-  saveUserEmailSettings(req.user.id, {
-    status: 'disconnected',
-    authMode: 'none',
-    provider: 'gmail',
-    address: '',
-    password: '',
-    imapHost: 'imap.gmail.com',
-    imapPort: 993,
-    smtpHost: 'smtp.gmail.com',
-    smtpPort: 465,
-    googleOAuth: { accessToken: '', refreshToken: '', expiryMs: 0 },
-    lastSync: null,
-    emailCount: 0,
-  });
-  clearInboxChannel(req.user.id, 'email');
-  logAudit(req.user.id, 'email', 'Disconnected email account');
+  const accountId = req.body?.accountId || null;
+  deleteEmailAccount(req.user.id, accountId);
+  const remaining = listEmailAccounts(req.user.id);
+  if (remaining.length === 0) {
+    saveUserEmailSettings(req.user.id, {
+      status: 'disconnected',
+      authMode: 'none',
+      provider: 'gmail',
+      address: '',
+      password: '',
+      imapHost: 'imap.gmail.com',
+      imapPort: 993,
+      smtpHost: 'smtp.gmail.com',
+      smtpPort: 465,
+      googleOAuth: { accessToken: '', refreshToken: '', expiryMs: 0 },
+      lastSync: null,
+      emailCount: 0,
+    });
+  }
+  logAudit(req.user.id, 'email', accountId ? `Disconnected email account ${accountId}` : 'Disconnected all email accounts');
   res.json({ ok: true, state: buildSnapshot(req.user) });
 });
 
@@ -707,21 +743,22 @@ app.post('/api/inbox/:id/reply', requireAuth, async (req, res) => {
   try {
     if (item.channel === 'whatsapp') {
       const target = item.jid || item.contact;
+      const profId = item.accountId || null;
       if (attBuf) {
         await sendWhatsAppMediaBuffer(req.user.id, target, {
           buffer: attBuf,
           fileName: path.basename(String(attachment.name)),
           mimeType: String(attachment.mimeType || 'application/octet-stream'),
           caption: cleanText,
-        });
+        }, profId);
       } else {
-        await sendWhatsAppMessage(req.user.id, target, cleanText);
+        await sendWhatsAppMessage(req.user.id, target, cleanText, profId);
       }
       return res.json({ ok: true, state: buildSnapshot(req.user) });
     }
 
-    // Email channel
-    const em = getUserSettings(req.user.id).email;
+    // Email channel (route through the specific email account that received this item)
+    const em = getEmailAccount(req.user.id, item.accountId) || getUserSettings(req.user.id).email;
     const mailPayload = {
       to: item.email,
       subject: String(subject || `Re: ${item.subject || ''}`).trim() || 'Follow-up',

@@ -7,10 +7,22 @@ const SCOPES = [
   'https://www.googleapis.com/auth/gmail.send',
 ].join(' ');
 
+function getGoogleClientId() {
+  return (process.env.GOOGLE_CLIENT_ID || process.env.LUMUS_DEFAULT_GOOGLE_CLIENT_ID || '').trim();
+}
+
+function getGoogleClientSecret() {
+  return (process.env.GOOGLE_CLIENT_SECRET || process.env.LUMUS_DEFAULT_GOOGLE_CLIENT_SECRET || '').trim();
+}
+
+function hasGoogleOAuthConfig() {
+  return Boolean(getGoogleClientId() && getGoogleClientSecret());
+}
+
 function getGoogleAuthUrl(redirectUri, stateToken) {
-  const clientId = (process.env.GOOGLE_CLIENT_ID || '').trim();
+  const clientId = getGoogleClientId();
   if (!clientId) {
-    throw new Error('Google Sign-In is not configured on this server (.env GOOGLE_CLIENT_ID missing).');
+    throw new Error('Google Sign-In is not configured on this server. Use Company Email (IMAP) or contact Lumus support.');
   }
   const params = new URLSearchParams({
     client_id: clientId,
@@ -25,8 +37,8 @@ function getGoogleAuthUrl(redirectUri, stateToken) {
 }
 
 async function exchangeCodeForTokens(code, redirectUri) {
-  const clientId = (process.env.GOOGLE_CLIENT_ID || '').trim();
-  const clientSecret = (process.env.GOOGLE_CLIENT_SECRET || '').trim();
+  const clientId = getGoogleClientId();
+  const clientSecret = getGoogleClientSecret();
   if (!clientId || !clientSecret) {
     throw new Error('Missing server Google OAuth credentials.');
   }
@@ -55,8 +67,8 @@ async function getValidAccessToken(tokens) {
   if (tokens?.accessToken && tokens?.expiryMs && Date.now() < tokens.expiryMs) {
     return tokens.accessToken;
   }
-  const clientId = (process.env.GOOGLE_CLIENT_ID || '').trim();
-  const clientSecret = (process.env.GOOGLE_CLIENT_SECRET || '').trim();
+  const clientId = getGoogleClientId();
+  const clientSecret = getGoogleClientSecret();
   if (!tokens?.refreshToken || !clientId || !clientSecret) {
     throw new Error('Google session expired. Click Sign in with Google again.');
   }
@@ -101,7 +113,7 @@ function formatTime(ms) {
   }
 }
 
-async function syncGmailOAuth(userId, tokens, limit = 15) {
+async function syncGmailOAuth(userId, tokens, limit = 15, accountId = '') {
   const accessToken = await getValidAccessToken(tokens);
   const listRes = await fetch(
     `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${limit}&labelIds=INBOX`,
@@ -146,8 +158,14 @@ async function syncGmailOAuth(userId, tokens, limit = 15) {
     });
   }
 
-  clearInboxChannel(userId, 'email');
-  for (const item of fetched) upsertInboxItem(userId, item);
+  clearInboxChannel(userId, 'email', accountId || null);
+  for (const item of fetched) {
+    if (accountId) {
+      item.accountId = accountId;
+      item.id = `${accountId}::${item.id}`;
+    }
+    upsertInboxItem(userId, item);
+  }
   logAudit(userId, 'email', `Synced ${fetched.length} Gmail messages via Google OAuth`);
   return fetched;
 }

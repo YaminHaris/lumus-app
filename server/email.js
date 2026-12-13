@@ -47,7 +47,7 @@ function formatTime(dateVal) {
   }
 }
 
-async function syncEmailsImap(userId, rawCfg, limit = 15) {
+async function syncEmailsImap(userId, rawCfg, limit = 15, accountId = '') {
   const cfg = resolveMailConfig(rawCfg);
   if (!cfg.address || !cfg.password) {
     throw new Error('Email address and password are required.');
@@ -107,8 +107,14 @@ async function syncEmailsImap(userId, rawCfg, limit = 15) {
     }
     await client.logout();
 
-    clearInboxChannel(userId, 'email');
-    for (const item of fetched) upsertInboxItem(userId, item);
+    clearInboxChannel(userId, 'email', accountId || null);
+    for (const item of fetched) {
+      if (accountId) {
+        item.accountId = accountId;
+        item.id = `${accountId}::${item.id}`;
+      }
+      upsertInboxItem(userId, item);
+    }
     logAudit(userId, 'email', `Synced ${fetched.length} emails via IMAP (${cfg.address})`);
     return fetched;
   } catch (err) {

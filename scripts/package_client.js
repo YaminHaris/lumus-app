@@ -41,6 +41,23 @@ async function buildClientBundle() {
   fs.mkdirSync(path.join(STAGE_DIR, 'web'), { recursive: true });
 
   // 1. Bundle all server/*.js into a single minified CommonJS file (externalizing node_modules)
+  // Bake Lumus's Google OAuth desktop credentials from local .env into the obfuscated bundle so clients get 1-click Google Sign-In
+  const localEnv = {};
+  const localEnvPath = path.join(ROOT, '.env');
+  if (fs.existsSync(localEnvPath)) {
+    for (const line of fs.readFileSync(localEnvPath, 'utf8').split('\n')) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+      if (m) localEnv[m[1]] = m[2].replace(/^['"]|['"]$/g, '');
+    }
+  }
+  const defineMap = {};
+  if (localEnv.GOOGLE_CLIENT_ID) {
+    defineMap['process.env.LUMUS_DEFAULT_GOOGLE_CLIENT_ID'] = JSON.stringify(localEnv.GOOGLE_CLIENT_ID);
+  }
+  if (localEnv.GOOGLE_CLIENT_SECRET) {
+    defineMap['process.env.LUMUS_DEFAULT_GOOGLE_CLIENT_SECRET'] = JSON.stringify(localEnv.GOOGLE_CLIENT_SECRET);
+  }
+
   console.log('[1/4] Bundling & obfuscating server runtime...');
   const serverOut = path.join(STAGE_DIR, 'server', 'app.bundle.js');
   await esbuild.build({
@@ -50,6 +67,7 @@ async function buildClientBundle() {
     target: 'node24',
     format: 'cjs',
     minify: true,
+    define: defineMap,
     external: [...externalDeps, 'node:*'],
     outfile: serverOut,
   });

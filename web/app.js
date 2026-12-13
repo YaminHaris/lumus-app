@@ -101,52 +101,80 @@ function renderConnections() {
   const waDot = el('waDot');
   const waText = el('waStatusText');
   const modalWaBadge = el('modalWaBadge');
+  const waProfiles = Array.isArray(whatsapp.profiles) ? whatsapp.profiles : [whatsapp];
+  const connectedWa = waProfiles.filter((p) => p.status === 'connected');
+  const qrWa = waProfiles.find((p) => p.status === 'qr_ready' && p.qrDataUrl);
 
   waDot.className = 'dot';
-  if (whatsapp.status === 'connected') {
+  if (qrWa) {
+    waDot.classList.add('pending');
+    waText.textContent = connectedWa.length > 0 ? `${connectedWa.length} Live · Scan QR` : 'Scan QR';
+    modalWaBadge.textContent = `QR Ready (${qrWa.label || qrWa.id})`;
+    modalWaBadge.className = 'mono-badge';
+    el('waQrImg').src = qrWa.qrDataUrl;
+    el('waQrArea').classList.remove('hidden');
+  } else if (connectedWa.length > 0) {
     waDot.classList.add('connected');
-    waText.textContent = whatsapp.phone ? `+${whatsapp.phone}` : 'Connected';
-    modalWaBadge.textContent = `Live (+${whatsapp.phone || 'Linked'}) · ${whatsapp.chatCount || 0} chats`;
+    waText.textContent = connectedWa.length > 1
+      ? `${connectedWa.length} WhatsApp Live`
+      : (connectedWa[0].phone ? `+${connectedWa[0].phone}` : 'Connected');
+    modalWaBadge.textContent = `${connectedWa.length} Live · ${whatsapp.chatCount || 0} chats`;
     modalWaBadge.className = 'mono-badge ok';
-    el('waDisconnectBtn').classList.remove('hidden');
-    el('waGenQrBtn').classList.add('hidden');
     el('waQrArea').classList.add('hidden');
     stopWaPolling();
-  } else if (whatsapp.status === 'qr_ready') {
-    waDot.classList.add('pending');
-    waText.textContent = 'Scan QR';
-    modalWaBadge.textContent = 'QR Ready — Scan Now';
-    modalWaBadge.className = 'mono-badge';
-    el('waDisconnectBtn').classList.add('hidden');
-    el('waGenQrBtn').classList.remove('hidden');
-    if (whatsapp.qrDataUrl) {
-      el('waQrImg').src = whatsapp.qrDataUrl;
-      el('waQrArea').classList.remove('hidden');
-    }
   } else if (whatsapp.status === 'connecting') {
     waDot.classList.add('pending');
     waText.textContent = 'Connecting…';
     modalWaBadge.textContent = 'Connecting…';
     modalWaBadge.className = 'mono-badge';
-    el('waDisconnectBtn').classList.add('hidden');
   } else {
     waText.textContent = 'Not linked';
     modalWaBadge.textContent = whatsapp.lastError ? `Error: ${whatsapp.lastError.slice(0, 28)}` : 'Disconnected';
     modalWaBadge.className = 'mono-badge';
-    el('waDisconnectBtn').classList.add('hidden');
-    el('waGenQrBtn').classList.remove('hidden');
     el('waQrArea').classList.add('hidden');
+  }
+
+  const primaryWa = waProfiles.find((p) => p.id === 'default') || whatsapp;
+  el('waDisconnectBtn').classList.toggle('hidden', primaryWa.status !== 'connected');
+  el('waGenQrBtn').classList.toggle('hidden', primaryWa.status === 'connected');
+
+  const waListEl = el('waProfilesList');
+  if (waListEl) {
+    const visibleProfs = waProfiles.filter((p) => p.status === 'connected' || p.status === 'qr_ready' || p.id !== 'default');
+    if (visibleProfs.length === 0) {
+      waListEl.innerHTML = '<div class="muted small" style="padding:4px 6px;">No WhatsApp profiles linked yet.</div>';
+    } else {
+      waListEl.innerHTML = visibleProfs
+        .map((p) => {
+          const phoneLbl = p.phone ? `+${p.phone}` : p.status;
+          return `<div class="account-row">
+            <div><strong>${escapeHtml(p.label || p.id)}</strong> <span class="muted">(${escapeHtml(phoneLbl)} · ${p.chatCount || 0} chats)</span></div>
+            <button type="button" class="glass-btn danger small wa-remove-btn" data-wa-id="${escapeHtml(p.id)}" style="padding:3px 8px;font-size:11px;">Unlink</button>
+          </div>`;
+        })
+        .join('');
+      waListEl.querySelectorAll('.wa-remove-btn').forEach((b) => {
+        b.onclick = async () => {
+          const data = await api('/api/whatsapp/disconnect', 'POST', { profileId: b.dataset.waId });
+          appState = data.state;
+          render();
+        };
+      });
+    }
   }
 
   const emailDot = el('emailDot');
   const emailText = el('emailStatusText');
   const modalEmailBadge = el('modalEmailBadge');
+  const emailAccounts = Array.isArray(email.accounts) ? email.accounts : [];
 
   emailDot.className = 'dot';
-  if (email.status === 'connected') {
+  if (emailAccounts.length > 0 || email.status === 'connected') {
     emailDot.classList.add('connected');
-    emailText.textContent = email.address || 'Connected';
-    modalEmailBadge.textContent = `Live (${email.emailCount || 0} synced)`;
+    emailText.textContent = emailAccounts.length > 1
+      ? `${emailAccounts.length} Emails Live`
+      : (email.address || 'Connected');
+    modalEmailBadge.textContent = `${Math.max(1, emailAccounts.length)} Live (${email.emailCount || 0} synced)`;
     modalEmailBadge.className = 'mono-badge ok';
     el('emailDisconnectBtn').classList.remove('hidden');
     el('emailSyncBtn').classList.remove('hidden');
@@ -156,6 +184,27 @@ function renderConnections() {
     modalEmailBadge.className = 'mono-badge';
     el('emailDisconnectBtn').classList.add('hidden');
     el('emailSyncBtn').classList.add('hidden');
+  }
+
+  const emListEl = el('emailAccountsList');
+  if (emListEl) {
+    if (emailAccounts.length === 0) {
+      emListEl.innerHTML = '<div class="muted small" style="padding:4px 6px;">No email accounts connected yet.</div>';
+    } else {
+      emListEl.innerHTML = emailAccounts
+        .map((a) => `<div class="account-row">
+          <div><strong>${escapeHtml(a.address)}</strong> <span class="muted">(${escapeHtml(a.provider || a.authMode)} · ${a.emailCount || 0} emails)</span></div>
+          <button type="button" class="glass-btn danger small em-remove-btn" data-em-id="${escapeHtml(a.id)}" style="padding:3px 8px;font-size:11px;">Remove</button>
+        </div>`)
+        .join('');
+      emListEl.querySelectorAll('.em-remove-btn').forEach((b) => {
+        b.onclick = async () => {
+          const data = await api('/api/email/disconnect', 'POST', { accountId: b.dataset.emId });
+          appState = data.state;
+          render();
+        };
+      });
+    }
   }
 }
 
@@ -882,13 +931,27 @@ function wireEvents() {
     else el('emailImapInput').value = '';
   };
 
-  el('waGenQrBtn').onclick = async () => {
-    const btn = el('waGenQrBtn');
+  // Password visibility toggle buttons (Login, IMAP Password, API Key)
+  document.querySelectorAll('.pw-toggle').forEach((btn) => {
+    btn.onclick = () => {
+      const target = el(btn.dataset.pwTarget);
+      if (!target) return;
+      const showing = target.type === 'text';
+      target.type = showing ? 'password' : 'text';
+      btn.textContent = showing ? 'Show' : 'Hide';
+    };
+  });
+
+  async function requestWaQr(newProfile = false) {
+    const btn = newProfile ? el('waAddProfileBtn') : el('waGenQrBtn');
+    const origText = btn.textContent;
     btn.disabled = true;
     btn.textContent = 'Generating live QR…';
     try {
-      const data = await api('/api/whatsapp/qr', 'POST');
+      const label = el('waProfileLabelInput')?.value.trim() || (newProfile ? 'Secondary WhatsApp' : 'Primary WhatsApp');
+      const data = await api('/api/whatsapp/qr', 'POST', { newProfile, label });
       appState = data.state;
+      if (el('waProfileLabelInput')) el('waProfileLabelInput').value = '';
       if (data.qrDataUrl) {
         el('waQrImg').src = data.qrDataUrl;
         el('waQrArea').classList.remove('hidden');
@@ -899,12 +962,15 @@ function wireEvents() {
       alert(err.message);
     } finally {
       btn.disabled = false;
-      btn.textContent = 'Generate Live WhatsApp QR';
+      btn.textContent = origText;
     }
-  };
+  }
+
+  el('waGenQrBtn').onclick = () => requestWaQr(false);
+  if (el('waAddProfileBtn')) el('waAddProfileBtn').onclick = () => requestWaQr(true);
 
   el('waDisconnectBtn').onclick = async () => {
-    const data = await api('/api/whatsapp/disconnect', 'POST');
+    const data = await api('/api/whatsapp/disconnect', 'POST', { profileId: 'default' });
     appState = data.state;
     render();
   };
@@ -912,7 +978,7 @@ function wireEvents() {
   el('googleSignInBtn').onclick = () => {
     const hasCfg = appState?.connections?.email?.hasGoogleOAuthConfig;
     if (!hasCfg) {
-      el('emailFeedback').textContent = 'Google Sign-In needs your one-time developer key in lumus-app/.env (see .env.example).';
+      el('emailFeedback').textContent = 'Google Sign-In is not configured on this installation. Use "Add Work Email" below or contact Lumus support.';
       return;
     }
     window.location.href = '/api/email/oauth/google/start';

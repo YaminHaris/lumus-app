@@ -46,7 +46,10 @@
         </label>
         <label>
           <span>Password</span>
-          <input id="authPasswordInput" type="password" class="glass-input" placeholder="At least 8 characters" required />
+          <div class="pw-wrap">
+            <input id="authPasswordInput" type="password" class="glass-input" placeholder="At least 8 characters" required />
+            <button type="button" class="pw-toggle" data-pw-target="authPasswordInput" aria-label="Show password">Show</button>
+          </div>
         </label>
         <div id="authError" class="auth-error hidden"></div>
         <button id="authSubmitBtn" type="submit" class="glass-btn accent" style="width:100%; padding:10px;">Sign In</button>
@@ -192,46 +195,51 @@
         <div class="setup-block">
           <div class="setup-head">
             <div>
-              <h3>1. WhatsApp Link</h3>
-              <p class="muted">Scan QR code from WhatsApp → Linked Devices.</p>
+              <h3>1. WhatsApp Profiles</h3>
+              <p class="muted">Link one or multiple WhatsApp numbers (Work, Export Desk, Personal) via Linked Devices QR.</p>
             </div>
             <span id="modalWaBadge" class="mono-badge">Disconnected</span>
           </div>
+          <div id="waProfilesList" class="logs-box" style="max-height:120px;margin-bottom:8px;"></div>
           <div id="waQrArea" class="qr-area hidden">
             <img id="waQrImg" alt="Live WhatsApp QR Code" />
             <div class="qr-actions">
               <p id="waQrHint" class="muted small">Open WhatsApp on your phone → Linked Devices → Link a Device → scan this QR. Auto-detects connection.</p>
             </div>
           </div>
-          <div class="row-actions">
-            <button id="waGenQrBtn" class="glass-btn accent">Generate Live WhatsApp QR</button>
-            <button id="waDisconnectBtn" class="glass-btn danger hidden">Logout &amp; Unlink</button>
+          <div class="row-actions" style="flex-wrap:wrap;">
+            <input id="waProfileLabelInput" type="text" class="glass-input" placeholder="Profile label (e.g. Export Desk)" style="max-width:210px;" />
+            <button id="waGenQrBtn" class="glass-btn accent">Link Primary WhatsApp QR</button>
+            <button id="waAddProfileBtn" class="glass-btn">+ Add Another WhatsApp</button>
+            <button id="waDisconnectBtn" class="glass-btn danger hidden">Logout Primary</button>
           </div>
         </div>
 
-        <!-- 2. Real Email (Clean Sign in with Google + IMAP fallback) -->
+        <!-- 2. Real Email (Multi-Account: Google OAuth + IMAP) -->
         <div class="setup-block">
           <div class="setup-head">
             <div>
-              <h3>2. Company Email</h3>
-              <p class="muted">Click Sign in with Google to choose any signed-in Gmail account.</p>
+              <h3>2. Company Emails</h3>
+              <p class="muted">Connect one or multiple Gmail, Zoho, Outlook, or custom IMAP accounts.</p>
             </div>
             <span id="modalEmailBadge" class="mono-badge">Disconnected</span>
           </div>
+          <div id="emailAccountsList" class="logs-box" style="max-height:120px;margin-bottom:8px;"></div>
 
           <div class="row-actions">
-            <button id="googleSignInBtn" class="glass-btn accent">Sign in with Google</button>
-            <button id="emailSyncBtn" class="glass-btn hidden">Sync Now</button>
-            <button id="emailDisconnectBtn" class="glass-btn danger hidden">Disconnect</button>
+            <button id="googleSignInBtn" class="glass-btn accent">+ Sign in with Google</button>
+            <button id="emailSyncBtn" class="glass-btn hidden">Sync All</button>
+            <button id="emailDisconnectBtn" class="glass-btn danger hidden">Disconnect All</button>
           </div>
           <span id="emailFeedback" class="muted small"></span>
 
           <details style="margin-top:4px;">
-            <summary class="muted small" style="cursor:pointer;">Other Company Email (Zoho / Outlook / Custom IMAP)</summary>
+            <summary class="muted small" style="cursor:pointer;">+ Add Work Email (Gmail App Password / Zoho / Outlook / Custom IMAP)</summary>
             <div class="form-grid" style="margin-top:8px;">
               <label>
                 <span>Provider</span>
                 <select id="emailProviderSelect" class="glass-input">
+                  <option value="gmail">Gmail (App Password)</option>
                   <option value="zoho">Zoho Mail (India)</option>
                   <option value="outlook">Outlook / Microsoft 365</option>
                   <option value="custom">Custom IMAP / SMTP</option>
@@ -243,15 +251,18 @@
               </label>
               <label>
                 <span>Password</span>
-                <input id="emailPassInput" type="password" class="glass-input" placeholder="Email password" />
+                <div class="pw-wrap">
+                  <input id="emailPassInput" type="password" class="glass-input" placeholder="Email / App password" />
+                  <button type="button" class="pw-toggle" data-pw-target="emailPassInput" aria-label="Show password">Show</button>
+                </div>
               </label>
               <label>
                 <span>IMAP Host (optional)</span>
-                <input id="emailImapInput" type="text" class="glass-input" placeholder="imap.zoho.in" />
+                <input id="emailImapInput" type="text" class="glass-input" placeholder="imap.gmail.com" />
               </label>
             </div>
             <div class="row-actions" style="margin-top:8px;">
-              <button id="emailConnectBtn" class="glass-btn">Connect IMAP</button>
+              <button id="emailConnectBtn" class="glass-btn">+ Add Email Account</button>
             </div>
           </details>
         </div>
@@ -291,7 +302,10 @@
           </div>
           <label class="full-width">
             <span>API Key</span>
-            <input id="apiKeyInput" type="password" class="glass-input" placeholder="sk-... (leave blank to keep existing)" />
+            <div class="pw-wrap">
+              <input id="apiKeyInput" type="password" class="glass-input" placeholder="AIza... or sk-... (leave blank to keep existing)" />
+              <button type="button" class="pw-toggle" data-pw-target="apiKeyInput" aria-label="Show API key">Show</button>
+            </div>
           </label>
           <div class="row-actions">
             <button type="submit" class="glass-btn accent">Save Backend Config</button>

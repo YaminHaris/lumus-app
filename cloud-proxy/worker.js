@@ -168,6 +168,58 @@ export default {
       return json({ ok: true, service: 'lumus-cloud-proxy', ts: new Date().toISOString() });
     }
 
+    // --- Website Direct UPI UTR -> Telegram 1-Tap Approve Notification ---
+    if (request.method === 'POST' && url.pathname === '/v1/billing/utr') {
+      const body = await request.json().catch(() => ({}));
+      const company = String(body.company || '').trim().slice(0, 100);
+      const name = String(body.name || '').trim().slice(0, 80);
+      const email = String(body.email || '').trim().toLowerCase().slice(0, 120);
+      const phone = String(body.phone || '').trim().slice(0, 30);
+      const plan = body.plan === 'enterprise' ? 'enterprise' : 'operations';
+      const amount = plan === 'enterprise' ? 'Rs. 65,000/mo' : 'Rs. 40,000/mo';
+      const utr = String(body.utr || '').trim().slice(0, 40);
+
+      if (!company || !email || utr.length < 8) {
+        return json({ ok: false, error: 'Company, email, and valid UTR are required.' }, 400);
+      }
+      if (!env.TG_BOT_TOKEN || !env.TG_CHAT_ID) {
+        return json({ ok: false, error: 'Telegram bot secrets not configured on Worker.' }, 503);
+      }
+
+      const text = [
+        'NEW LUMUS UPI PAYMENT SUBMITTED',
+        `Company: ${company}`,
+        `Contact: ${name || company}`,
+        `Email: ${email}`,
+        `Phone: ${phone || 'N/A'}`,
+        `Plan: ${plan} (${amount})`,
+        `UTR: ${utr}`,
+        '',
+        'Check your bank/UPI app and tap Approve to auto-email Lumus-Installer-Bundle.zip:',
+      ].join('\n');
+
+      const tgRes = await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: env.TG_CHAT_ID,
+          text,
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: 'Approve & Email Installer', callback_data: `lumus_ok|${plan}` },
+                { text: 'Reject', callback_data: 'lumus_no' },
+              ],
+            ],
+          },
+        }),
+      });
+      if (!tgRes.ok) {
+        return json({ ok: false, error: 'Could not notify approval bot.' }, 502);
+      }
+      return json({ ok: true, notified: true });
+    }
+
     // --- Website Self-Serve Billing: Create Razorpay Subscription / Payment Link ---
     if (request.method === 'POST' && url.pathname === '/v1/billing/checkout') {
       const body = await request.json().catch(() => ({}));

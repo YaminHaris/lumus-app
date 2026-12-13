@@ -1,0 +1,9 @@
+name = "lumus-cloud-proxy"
+main = "worker.js"
+compatibility_date = "2025-12-01"
+
+# After running `npx wrangler kv namespace create LICENSES`,
+# paste your KV namespace ID below:
+# [[kv_namespaces]]
+# binding = "LICENSES"
+# id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"

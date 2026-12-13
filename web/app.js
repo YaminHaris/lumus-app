@@ -18,6 +18,10 @@ async function api(path, method = 'GET', body = null) {
   }
   const res = await fetch(path, opts);
   const data = await res.json();
+  if (res.status === 402 || data.licensePaused) {
+    showLicensePausedOverlay(data.error);
+    throw new Error(data.error || 'Subscription paused.');
+  }
   if (res.status === 401 && !path.startsWith('/api/auth/')) {
     showAuthScreen();
     throw new Error('Session expired. Please sign in.');
@@ -30,6 +34,27 @@ async function api(path, method = 'GET', body = null) {
     throw new Error(data.error || `Request failed (${res.status})`);
   }
   return data;
+}
+
+function showLicensePausedOverlay(message) {
+  stopWaPolling();
+  let ov = document.getElementById('lumusLicenseOverlay');
+  if (!ov) {
+    ov = document.createElement('div');
+    ov.id = 'lumusLicenseOverlay';
+    ov.style.cssText =
+      'position:fixed;inset:0;z-index:99999;background:rgba(7,9,14,0.96);display:flex;align-items:center;justify-content:center;padding:24px;font-family:system-ui,sans-serif;color:#f8fafc;';
+    ov.innerHTML = `<div style="max-width:440px;width:100%;background:#111827;border:1px solid #38bdf8;border-radius:16px;padding:28px;text-align:center;">
+      <div style="font-size:12px;letter-spacing:2px;color:#38bdf8;font-weight:700;margin-bottom:8px;">LUMUS LICENSE</div>
+      <h2 style="margin:0 0 12px;font-size:20px;">Subscription Paused</h2>
+      <p id="lumusLicenseMsg" style="margin:0 0 20px;color:#94a3b8;font-size:14px;line-height:1.5;"></p>
+      <div style="font-size:13px;color:#cbd5e1;margin-bottom:20px;">Support: <strong>+91 9074713467</strong> &middot; alyaminbinharis@gmail.com</div>
+      <button onclick="window.location.reload()" style="background:#38bdf8;color:#07090e;border:none;border-radius:8px;padding:10px 18px;font-weight:700;cursor:pointer;">Retry Verification</button>
+    </div>`;
+    document.body.appendChild(ov);
+  }
+  const msgEl = document.getElementById('lumusLicenseMsg');
+  if (msgEl) msgEl.textContent = message || 'Your Lumus subscription is currently paused. Please contact Lumus support to reactivate.';
 }
 
 function showAuthScreen(mode = null) {

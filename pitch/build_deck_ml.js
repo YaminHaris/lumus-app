@@ -195,12 +195,12 @@ async function buildDeckMl() {
         ],
       },
       {
-        title: '3. കൃത്യമായ ആളുകളിലേക്ക് അയക്കുന്നു',
+        title: '3. സുരക്ഷിതമായ ഡെലിവറി',
         color: PURPLE,
         items: [
           'WhatsApp, Gmail വഴി ഒരു കമ്പനിയിലെ ബന്ധപ്പെട്ടവരെ കണ്ടെത്തുന്നു',
           'തയ്യാറാക്കിയ PDF / Excel ഫയലുകൾ തനിയെ അറ്റാച്ച് ചെയ്യുന്നു',
-          'നിങ്ങളുടെ Approve ക്ലിക്കിന് ശേഷം ഒന്നിച്ച് അയക്കുന്നു',
+          'Approve ക്ലിക്കിന് ശേഷം anti-ban സുരക്ഷയോടെ കൃത്യമായി അയക്കുന്നു',
         ],
       },
     ];
@@ -259,7 +259,7 @@ async function buildDeckMl() {
       'കമ്പനി ഫയലുകളും ഡാറ്റയും നിങ്ങളുടെ സ്വന്തം ഓഫീസ് PC-യിൽ തന്നെ.',
       'API കീകളും ടോക്കണുകളും AES-256-GCM വഴി എൻക്രിപ്റ്റ് ചെയ്യുന്നു.',
       'ഓരോ ജീവനക്കാരനും പ്രത്യേകം WhatsApp / Gmail സുരക്ഷാ അക്കൗണ്ട്.',
-      'അനുവദിച്ച ഫോൾഡറിന് പുറത്തുള്ള ഫയലുകൾ വായിക്കുന്നത് തടയുന്നു.',
+      'WhatsApp Anti-ban rate guard-ഉം ഓട്ടോ-റീകണക്ട് സംവിധാനവും.',
       'അയക്കുന്ന എല്ലാ മെസ്സേജുകളുടെയും ഫയലുകളുടെയും പൂർണ്ണ ഓഡിറ്റ് ലോഗ്.',
     ];
     s.addText(
@@ -272,46 +272,57 @@ async function buildDeckMl() {
   // SLIDE 8 — ROI & PRICING
   {
     const s = pptx.addSlide();
-    addHeader(s, 'വിലനിർണ്ണയം', 'കമ്പനികൾക്ക് ലാഭകരമായ പൈലറ്റ് & ഗ്രോത്ത് പ്ലാനുകൾ');
+    addHeader(s, 'വിലനിർണ്ണയം', 'കമ്പനികൾക്ക് ലാഭകരമായ ഓപ്പറേഷൻസ് & എന്റർപ്രൈസ് പ്ലാനുകൾ');
+
+    // ROI callout banner
+    s.addShape(pptx.ShapeType.roundRect, {
+      x: 0.55, y: 1.18, w: 8.90, h: 0.44, rectRadius: 0.08,
+      fill: { color: '0C2438' }, line: { color: ACCENT, width: 1 },
+    });
+    s.addText(
+      'ROI:  ഒരു ഓർഡർ നഷ്ടപ്പെട്ടാലോ 5 സ്റ്റാഫിന്റെ 2 മണിക്കൂർ/ദിവസം നഷ്ടപ്പെട്ടാലോ ₹1,00,000+/മാസം നഷ്ടം — Lumus ആദ്യ ആഴ്ചയിൽ മുതലാകും.',
+      { x: 0.70, y: 1.23, w: 8.60, h: 0.34, fontSize: 9.2, bold: true, color: TEXT, fontFace: FONT, valign: 'middle', margin: 0 }
+    );
+
     const tiers = [
       {
-        name: '30-ദിവസത്തെ പൈലറ്റ് പ്ലാൻ',
-        price: '₹15,000 / മാസം',
-        sub: '5 ജീവനക്കാർ വരെ  ·  സമ്പൂർണ്ണ സെറ്റപ്പ്',
+        name: 'കമ്പനി ഓപ്പറേഷൻസ് (30-ദിവസ പൈലറ്റ്)',
+        price: '₹40,000 / മാസം',
+        sub: '10 ജീവനക്കാർ വരെ  ·  ₹25,000 സെറ്റപ്പ് ഫീസ് പൈലറ്റിന് സൗജന്യം',
         accent: ACCENT,
         points: [
           'ഓഫീസ് Windows PC-യിൽ നേരിട്ടുള്ള ഇൻസ്റ്റാളേഷൻ',
-          'WhatsApp + Gmail + വോയ്‌സ് നോട്ട് + PDF/Excel/PPTX എഞ്ചിൻ',
-          'Gemini 2.5 Flash AI (അല്ലെങ്കിൽ കമ്പനിയുടെ സ്വന്തം API Key)',
-          'കമ്പനിയുടെ നിയമങ്ങൾക്കനുസരിച്ചുള്ള ഫൗണ്ടർ ഓൺബോർഡിംഗ്',
+          'ഓരോ സ്റ്റാഫിനും WhatsApp + Gmail + വോയ്‌സ് നോട്ട് + PDF/Excel',
+          'Gemini 2.5 Flash AI (അല്ലെങ്കിൽ BYOK) + Anti-ban സുരക്ഷ',
+          'ഫൗണ്ടർ ഓൺബോർഡിംഗ്, 2 ക്വോട്ട് ടെംപ്ലേറ്റുകൾ & നേരിട്ടുള്ള സപ്പോർട്ട്',
         ],
       },
       {
-        name: 'കമ്പനി ഗ്രോത്ത് പ്ലാൻ',
-        price: '₹25,000 / മാസം',
-        sub: '15 ജീവനക്കാർ വരെ  ·  മുൻഗണനാ സപ്പോർട്ട്',
+        name: 'എന്റർപ്രൈസ് & മൾട്ടി-ഡെസ്ക് പ്ലാൻ',
+        price: '₹65,000 / മാസം',
+        sub: '25 ജീവനക്കാർ വരെ  ·  മുൻഗണനാ സപ്പോർട്ട് (SLA)',
         accent: GREEN,
         points: [
-          'പൈലറ്റ് ഫീച്ചറുകൾക്കൊപ്പം Gemini 2.5 Pro / Claude Sonnet',
-          'പ്രത്യേക ബാക്കപ്പുകളും മുഴുവൻ ടീമിനുമുള്ള സെറ്റപ്പും',
-          'കമ്പനിയുടെ Excel / Tally ടെംപ്ലേറ്റുകളുമായുള്ള സംയോജനം',
-          'പ്രതിദിന റിപ്പോർട്ടുകളും സമ്പൂർണ്ണ കംപ്ലയൻസ് ലോഗുകളും',
+          'ഓപ്പറേഷൻസ് ഫീച്ചറുകൾക്കൊപ്പം Gemini 2.5 Pro / Claude Sonnet',
+          'പ്രത്യേക ഡെപ്ലോയ്‌മെന്റ്, ഓട്ടോ-റീകണക്ട് മോണിറ്ററിംഗ് & ബാക്കപ്പുകൾ',
+          'കസ്റ്റം Tally / ERP സംയോജനം (പ്രത്യേക വൺ-ടൈം സെറ്റപ്പ് ഫീസ്)',
+          'പ്രതിദിന റിപ്പോർട്ടുകളും സമ്പൂർണ്ണ കംപ്ലയൻസ് ഓഡിറ്റ് ലോഗുകളും',
         ],
       },
     ];
     tiers.forEach((t, i) => {
       const x = 0.55 + i * 4.60;
       s.addShape(pptx.ShapeType.roundRect, {
-        x, y: 1.28, w: 4.30, h: 3.66, rectRadius: 0.14,
+        x, y: 1.74, w: 4.30, h: 3.32, rectRadius: 0.14,
         fill: { color: CARD }, line: { color: t.accent, width: 1.5 },
       });
-      s.addText(t.name, { x: x + 0.28, y: 1.46, w: 3.74, h: 0.30, fontSize: 13.5, bold: true, color: TEXT, fontFace: FONT, margin: 0 });
-      s.addText(t.price, { x: x + 0.28, y: 1.82, w: 3.74, h: 0.44, fontSize: 22, bold: true, color: t.accent, fontFace: FONT, margin: 0 });
-      s.addText(t.sub, { x: x + 0.28, y: 2.32, w: 3.74, h: 0.24, fontSize: 10, color: MUTED, fontFace: FONT, margin: 0 });
-      s.addShape(pptx.ShapeType.rect, { x: x + 0.28, y: 2.64, w: 3.74, h: 0.012, fill: { color: BORDER } });
+      s.addText(t.name, { x: x + 0.24, y: 1.88, w: 3.82, h: 0.30, fontSize: 11.5, bold: true, color: TEXT, fontFace: FONT, margin: 0 });
+      s.addText(t.price, { x: x + 0.24, y: 2.22, w: 3.82, h: 0.42, fontSize: 21, bold: true, color: t.accent, fontFace: FONT, margin: 0 });
+      s.addText(t.sub, { x: x + 0.24, y: 2.68, w: 3.82, h: 0.24, fontSize: 8.6, color: MUTED, fontFace: FONT, margin: 0 });
+      s.addShape(pptx.ShapeType.rect, { x: x + 0.24, y: 2.98, w: 3.82, h: 0.012, fill: { color: BORDER } });
       s.addText(
         t.points.map((p) => ({ text: p, options: { bullet: true, breakLine: true } })),
-        { x: x + 0.28, y: 2.80, w: 3.74, h: 2.00, fontSize: 9.8, color: TEXT, fontFace: FONT, paraSpaceAfter: 9, lineSpacing: 14, valign: 'top', margin: 0 }
+        { x: x + 0.24, y: 3.12, w: 3.82, h: 1.84, fontSize: 9.0, color: TEXT, fontFace: FONT, paraSpaceAfter: 7, lineSpacing: 13, valign: 'top', margin: 0 }
       );
     });
     addFooter(s, 8);

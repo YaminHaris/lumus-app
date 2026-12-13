@@ -21,5 +21,9 @@
     "pino": "^10.4.0",
     "pptxgenjs": "^4.0.1",
     "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "javascript-obfuscator": "^5.12.0"
   }
 }

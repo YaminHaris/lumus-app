@@ -194,12 +194,12 @@ async function buildDeck() {
         ],
       },
       {
-        title: '3. Multi-Channel Delivery',
+        title: '3. Safe Multi-Channel Delivery',
         color: PURPLE,
         items: [
           'Maps contacts across WhatsApp, Gmail & Company Memory',
           'Attaches generated PDF, Excel, or PPTX automatically',
-          'Batch-sends to client groups after 1-click human approval',
+          'Rate-limited, 1-click human-approved quote & follow-up delivery',
         ],
       },
     ];
@@ -256,8 +256,8 @@ async function buildDeck() {
     s.addText('Audited Controls', { x: 6.60, y: 1.44, w: 2.65, h: 0.30, fontSize: 13.5, bold: true, color: GREEN, fontFace: 'Arial', margin: 0 });
     const secPoints = [
       'AES-256-GCM encrypted keys & tokens in SQLite WAL.',
-      'Owner-controlled team access + SHA-256 hashed sessions.',
-      'Sandboxed HTML email viewer & strict attachment CSP.',
+      'Per-seat isolated WhatsApp/Gmail + SHA-256 hashed sessions.',
+      'Anti-ban WhatsApp rate guard + exponential auto-reconnect.',
       'Realpath + symlink guard blocks all out-of-folder reads.',
       'Full timestamped audit log of every sync & sent message.',
     ];
@@ -271,46 +271,57 @@ async function buildDeck() {
   // SLIDE 8 — ROI & PRICING
   {
     const s = pptx.addSlide();
-    addHeader(s, 'Commercial Model', 'High-ROI Pricing Built for Export & Mid-Market Teams');
+    addHeader(s, 'Commercial Model', 'High-ROI Pricing Built for Export & B2B Teams');
+
+    // ROI callout banner
+    s.addShape(pptx.ShapeType.roundRect, {
+      x: 0.55, y: 1.18, w: 8.90, h: 0.44, rectRadius: 0.08,
+      fill: { color: '0C2438' }, line: { color: ACCENT, width: 1 },
+    });
+    s.addText(
+      'ROI:  1 missed export order or 2 hrs/day across 5 staff = ₹1,00,000+/mo lost.  Lumus pays for itself in Week 1.',
+      { x: 0.72, y: 1.24, w: 8.56, h: 0.32, fontSize: 10.5, bold: true, color: TEXT, fontFace: 'Arial', valign: 'middle', margin: 0 }
+    );
+
     const tiers = [
       {
-        name: '30-Day Paid Pilot',
-        price: '₹15,000 / mo',
-        sub: 'Up to 5 seats  ·  All-inclusive',
+        name: 'Company Operations (30-Day Pilot)',
+        price: '₹40,000 / mo',
+        sub: 'Up to 10 seats  ·  ₹25,000 setup waived for founding pilots',
         accent: ACCENT,
         points: [
-          'On-prem Windows PC install or hosted HTTPS workspace',
-          'WhatsApp + Gmail + Voice Notes + PDF/Excel/PPTX engine',
-          'Gemini 2.5 Flash AI included (or Bring Your Own Key)',
-          'Direct founder onboarding & company memory calibration',
+          'On-prem Windows PC install or isolated HTTPS workspace',
+          'Per-seat WhatsApp + Gmail + Voice Notes + PDF/Excel/PPTX',
+          'Gemini 2.5 Flash AI included (or BYOK) + anti-ban rate guard',
+          'Founder onboarding, 2 standard quote templates & direct SLA',
         ],
       },
       {
-        name: 'Company Growth Plan',
-        price: '₹25,000 / mo',
-        sub: 'Up to 15 seats  ·  Priority SLA',
+        name: 'Enterprise & Multi-Desk Plan',
+        price: '₹65,000 / mo',
+        sub: 'Up to 25 seats  ·  Priority SLA & Dedicated Support',
         accent: GREEN,
         points: [
-          'Everything in Pilot + Gemini 2.5 Pro / Claude Sonnet tier',
-          'Dedicated isolated deployment + daily encrypted backups',
-          'Custom Excel / Tally / ERP template workflows',
-          'Daily operations digest & full compliance audit logs',
+          'Everything in Operations + Gemini 2.5 Pro / Claude Sonnet tier',
+          'Dedicated deployment, auto-reconnect health & daily backups',
+          'Custom Tally / ERP workflows (scoped via one-time setup fee)',
+          'Daily leadership digest & full compliance audit logs',
         ],
       },
     ];
     tiers.forEach((t, i) => {
       const x = 0.55 + i * 4.60;
       s.addShape(pptx.ShapeType.roundRect, {
-        x, y: 1.28, w: 4.30, h: 3.66, rectRadius: 0.14,
+        x, y: 1.74, w: 4.30, h: 3.32, rectRadius: 0.14,
         fill: { color: CARD }, line: { color: t.accent, width: 1.5 },
       });
-      s.addText(t.name, { x: x + 0.28, y: 1.48, w: 3.74, h: 0.30, fontSize: 15, bold: true, color: TEXT, fontFace: 'Arial', margin: 0 });
-      s.addText(t.price, { x: x + 0.28, y: 1.84, w: 3.74, h: 0.44, fontSize: 24, bold: true, color: t.accent, fontFace: 'Arial', margin: 0 });
-      s.addText(t.sub, { x: x + 0.28, y: 2.34, w: 3.74, h: 0.24, fontSize: 10.5, color: MUTED, fontFace: 'Arial', margin: 0 });
-      s.addShape(pptx.ShapeType.rect, { x: x + 0.28, y: 2.66, w: 3.74, h: 0.012, fill: { color: BORDER } });
+      s.addText(t.name, { x: x + 0.26, y: 1.90, w: 3.78, h: 0.28, fontSize: 13.5, bold: true, color: TEXT, fontFace: 'Arial', margin: 0 });
+      s.addText(t.price, { x: x + 0.26, y: 2.22, w: 3.78, h: 0.42, fontSize: 23, bold: true, color: t.accent, fontFace: 'Arial', margin: 0 });
+      s.addText(t.sub, { x: x + 0.26, y: 2.68, w: 3.78, h: 0.24, fontSize: 9.5, color: MUTED, fontFace: 'Arial', margin: 0 });
+      s.addShape(pptx.ShapeType.rect, { x: x + 0.26, y: 2.98, w: 3.78, h: 0.012, fill: { color: BORDER } });
       s.addText(
         t.points.map((p) => ({ text: p, options: { bullet: true, breakLine: true } })),
-        { x: x + 0.28, y: 2.82, w: 3.74, h: 1.98, fontSize: 10.5, color: TEXT, fontFace: 'Arial', paraSpaceAfter: 9, lineSpacing: 14.5, valign: 'top', margin: 0 }
+        { x: x + 0.26, y: 3.12, w: 3.78, h: 1.84, fontSize: 9.8, color: TEXT, fontFace: 'Arial', paraSpaceAfter: 8, lineSpacing: 13.5, valign: 'top', margin: 0 }
       );
     });
     addFooter(s, 8);

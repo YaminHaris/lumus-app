@@ -57,6 +57,7 @@ const {
 } = require('./db');
 const { enrichInbox } = require('./triage');
 const { generateReply } = require('./llm');
+const { startLicenseWatcher, getLicenseState, requireActiveLicense } = require('./license');
 const {
   listApprovedFiles,
   readWorkspaceFile,
@@ -87,8 +88,9 @@ const {
   fetchGmailAttachment,
 } = require('./google_oauth');
 
-// Ensure master encryption key exists on startup
+// Ensure master encryption key exists on startup & begin license watcher
 getMasterKey();
+startLicenseWatcher();
 
 const app = express();
 const PORT = process.env.PORT || 4173;
@@ -142,7 +144,7 @@ function requireAuth(req, res, next) {
     return res.status(401).json({ ok: false, error: 'Authentication required' });
   }
   req.user = user;
-  next();
+  return requireActiveLicense(req, res, next);
 }
 
 function buildSnapshot(user) {
@@ -817,6 +819,13 @@ app.post('/api/actions/approve', requireAuth, async (req, res) => {
       action.status = 'executed';
     } else if (action.type === 'batch_send' && Array.isArray(action.recipients)) {
       const em = getUserSettings(req.user.id).email;
+      const waRecipients = action.recipients.filter((r) => r.channel !== 'email');
+      const MAX_WA_BATCH = Math.max(1, Number(process.env.WA_MAX_BATCH_RECIPIENTS || 10));
+      if (waRecipients.length > MAX_WA_BATCH) {
+        return res.status(400).json({
+          error: `WhatsApp anti-ban guard: max ${MAX_WA_BATCH} WhatsApp recipients per approval (got ${waRecipients.length}). Split into smaller follow-up batches.`,
+        });
+      }
       for (const rec of action.recipients) {
         const att = rec.attachmentPath || action.attachmentPath || null;
         if (rec.channel === 'email') {

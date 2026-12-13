@@ -21,6 +21,12 @@ function getMediaDir(userId) {
   return path.join(MEDIA_BASE_DIR, safeId);
 }
 
+// Anti-ban outbound safety limits (per WhatsApp account)
+const WA_MAX_PER_MIN = Math.max(1, Number(process.env.WA_MAX_PER_MIN || 8));
+const WA_MAX_PER_HOUR = Math.max(5, Number(process.env.WA_MAX_PER_HOUR || 60));
+const WA_MIN_DELAY_MS = Math.max(500, Number(process.env.WA_MIN_DELAY_MS || 2500));
+const WA_JITTER_MS = Math.max(0, Number(process.env.WA_JITTER_MS || 2000));
+
 function getSessionCtx(userId) {
   if (!sessions.has(userId)) {
     const existingChats = new Map();
@@ -32,6 +38,11 @@ function getSessionCtx(userId) {
       sock: null,
       downloadMedia: null,
       starting: false,
+      reconnectAttempts: 0,
+      reconnectTimer: null,
+      sendTimestamps: [],
+      lastSentAt: 0,
+      sendQueue: Promise.resolve(),
       chats: existingChats,
       state: {
         status: 'disconnected',
@@ -41,10 +52,47 @@ function getSessionCtx(userId) {
         qrUpdatedAt: null,
         lastError: null,
         lastSync: null,
+        lastDisconnectedAt: null,
+        reconnectAttempts: 0,
       },
     });
   }
   return sessions.get(userId);
+}
+
+function enqueueOutboundSend(ctx, fn) {
+  const run = ctx.sendQueue.then(async () => {
+    const now = Date.now();
+    // Prune timestamps older than 1 hour
+    ctx.sendTimestamps = ctx.sendTimestamps.filter((t) => now - t < 60 * 60 * 1000);
+    const lastMinCount = ctx.sendTimestamps.filter((t) => now - t < 60 * 1000).length;
+    if (lastMinCount >= WA_MAX_PER_MIN) {
+      logAudit(ctx.userId, 'whatsapp', `Blocked outbound send: per-minute safety cap (${WA_MAX_PER_MIN}/min) reached`, 'WARN');
+      throw new Error(`WhatsApp anti-ban safety limit reached (${WA_MAX_PER_MIN} messages/min). Please wait a minute before sending more.`);
+    }
+    if (ctx.sendTimestamps.length >= WA_MAX_PER_HOUR) {
+      logAudit(ctx.userId, 'whatsapp', `Blocked outbound send: hourly safety cap (${WA_MAX_PER_HOUR}/hr) reached`, 'WARN');
+      throw new Error(`WhatsApp anti-ban hourly safety limit reached (${WA_MAX_PER_HOUR} messages/hr) to protect your business number.`);
+    }
+
+    // Human-paced spacing + randomized jitter between consecutive sends
+    if (ctx.lastSentAt > 0) {
+      const targetGap = WA_MIN_DELAY_MS + Math.floor(Math.random() * WA_JITTER_MS);
+      const elapsed = Date.now() - ctx.lastSentAt;
+      if (elapsed < targetGap) {
+        await new Promise((r) => setTimeout(r, targetGap - elapsed));
+      }
+    }
+
+    const res = await fn();
+    const sentAt = Date.now();
+    ctx.lastSentAt = sentAt;
+    ctx.sendTimestamps.push(sentAt);
+    return res;
+  });
+  // Keep queue chain alive even if a send fails
+  ctx.sendQueue = run.catch(() => {});
+  return run;
 }
 
 function cleanPhoneFromJid(jid) {
@@ -365,12 +413,18 @@ async function startWhatsApp(userId) {
       }
 
       if (connection === 'open') {
+        if (ctx.reconnectTimer) {
+          clearTimeout(ctx.reconnectTimer);
+          ctx.reconnectTimer = null;
+        }
+        ctx.reconnectAttempts = 0;
         ctx.state.status = 'connected';
         ctx.state.qrDataUrl = null;
         ctx.state.phone = cleanPhoneFromJid(sock?.user?.id);
         ctx.state.name = sock?.user?.name || null;
         ctx.state.lastSync = new Date().toISOString();
         ctx.state.lastError = null;
+        ctx.state.reconnectAttempts = 0;
         logAudit(userId, 'whatsapp', `Connected as +${ctx.state.phone} (${ctx.chats.size} cached chats)`);
 
         sock
@@ -392,10 +446,17 @@ async function startWhatsApp(userId) {
       if (connection === 'close') {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const loggedOut = statusCode === DisconnectReason.loggedOut;
+        const replaced = statusCode === DisconnectReason.connectionReplaced;
         ctx.sock = null;
         ctx.starting = false;
+        ctx.state.lastDisconnectedAt = new Date().toISOString();
+        if (ctx.reconnectTimer) {
+          clearTimeout(ctx.reconnectTimer);
+          ctx.reconnectTimer = null;
+        }
 
         if (loggedOut) {
+          ctx.reconnectAttempts = 0;
           ctx.state = {
             status: 'disconnected',
             phone: null,
@@ -404,17 +465,32 @@ async function startWhatsApp(userId) {
             qrUpdatedAt: null,
             lastError: 'Logged out from phone',
             lastSync: null,
+            lastDisconnectedAt: new Date().toISOString(),
+            reconnectAttempts: 0,
           };
           ctx.chats.clear();
           clearInboxChannel(userId, 'whatsapp');
           fs.rmSync(authDir, { recursive: true, force: true });
           logAudit(userId, 'whatsapp', 'Logged out from phone; cleared auth & inbox', 'WARN');
+        } else if (replaced) {
+          ctx.reconnectAttempts = 0;
+          ctx.state.status = 'disconnected';
+          ctx.state.reconnectAttempts = 0;
+          ctx.state.lastError = 'WhatsApp session replaced by another device — reconnect in Setup if needed.';
+          logAudit(userId, 'whatsapp', 'Connection replaced by another session; paused auto-reconnect', 'WARN');
         } else {
+          ctx.reconnectAttempts += 1;
+          ctx.state.reconnectAttempts = ctx.reconnectAttempts;
           ctx.state.status = 'connecting';
-          ctx.state.lastError = lastDisconnect?.error?.message || 'Reconnecting…';
-          setTimeout(() => {
+          const baseDelay = Math.min(60000, 3000 * Math.pow(2, Math.min(ctx.reconnectAttempts - 1, 4)));
+          const jitter = Math.floor(Math.random() * 1500);
+          const delayMs = baseDelay + jitter;
+          ctx.state.lastError = `${lastDisconnect?.error?.message || 'Disconnected'} — auto-reconnecting in ${Math.round(delayMs / 1000)}s (attempt #${ctx.reconnectAttempts})`;
+          logAudit(userId, 'whatsapp', `Disconnected (code ${statusCode || 'unknown'}); scheduling backoff reconnect #${ctx.reconnectAttempts} in ${delayMs}ms`, 'WARN');
+          ctx.reconnectTimer = setTimeout(() => {
+            ctx.reconnectTimer = null;
             startWhatsApp(userId).catch(() => {});
-          }, 3000);
+          }, delayMs);
         }
       }
     });
@@ -493,6 +569,11 @@ async function waitForQR(userId, timeoutMs = 15000) {
 
 async function disconnectWhatsApp(userId) {
   const ctx = getSessionCtx(userId);
+  if (ctx.reconnectTimer) {
+    clearTimeout(ctx.reconnectTimer);
+    ctx.reconnectTimer = null;
+  }
+  ctx.reconnectAttempts = 0;
   try {
     if (ctx.sock) {
       await ctx.sock.logout().catch(() => {});
@@ -542,16 +623,64 @@ function resolveJid(ctx, target) {
   return null;
 }
 
-async function sendWhatsAppMessage(userId, jidOrContact, text) {
-  const ctx = getSessionCtx(userId);
-  if (!ctx.sock || ctx.state.status !== 'connected') {
+async function ensureConnected(userId, ctx, timeoutMs = 12000) {
+  if (ctx.sock && ctx.state.status === 'connected') return;
+
+  const hasCreds = fs.existsSync(path.join(getAuthDir(userId), 'creds.json'));
+  const inProgress = ctx.starting || ctx.state.status === 'connecting' || ctx.state.status === 'reconnecting';
+  if (!hasCreds && !inProgress) {
     throw new Error('WhatsApp is not connected. Scan the QR code in Setup first.');
   }
+
+  if (!inProgress && hasCreds) {
+    startWhatsApp(userId).catch(() => {});
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (ctx.sock && ctx.state.status === 'connected') return;
+    if (ctx.state.status === 'qr_ready' || ctx.state.lastError === 'Logged out from phone') {
+      throw new Error('WhatsApp session requires QR scan in Setup.');
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error('WhatsApp is reconnecting — please retry in a few seconds.');
+}
+
+async function sendWithRetry(userId, ctx, jid, payload) {
+  return enqueueOutboundSend(ctx, async () => {
+    let lastErr;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await ensureConnected(userId, ctx);
+      try {
+        return await ctx.sock.sendMessage(jid, payload);
+      } catch (err) {
+        lastErr = err;
+        const msg = String(err?.message || err || '').toLowerCase();
+        const transient =
+          !ctx.sock ||
+          ctx.state.status !== 'connected' ||
+          msg.includes('connection') ||
+          msg.includes('closed') ||
+          msg.includes('timeout') ||
+          msg.includes('econnreset') ||
+          msg.includes('stream');
+        if (!transient || attempt === 1) throw err;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+    throw lastErr;
+  });
+}
+
+async function sendWhatsAppMessage(userId, jidOrContact, text) {
+  const ctx = getSessionCtx(userId);
+  await ensureConnected(userId, ctx);
   const jid = resolveJid(ctx, jidOrContact);
   if (!jid) {
     throw new Error(`Could not resolve WhatsApp contact "${jidOrContact}".`);
   }
-  await ctx.sock.sendMessage(jid, { text });
+  await sendWithRetry(userId, ctx, jid, { text });
 
   const existing = ctx.chats.get(jid) || {
     id: jid,
@@ -596,9 +725,7 @@ const MIME_MAP = {
 
 async function sendWhatsAppFile(userId, jidOrContact, filePath, caption = '') {
   const ctx = getSessionCtx(userId);
-  if (!ctx.sock || ctx.state.status !== 'connected') {
-    throw new Error('WhatsApp is not connected. Scan the QR code in Setup first.');
-  }
+  await ensureConnected(userId, ctx);
   const jid = resolveJid(ctx, jidOrContact);
   if (!jid) {
     throw new Error(`Could not resolve WhatsApp contact "${jidOrContact}".`);
@@ -611,7 +738,7 @@ async function sendWhatsAppFile(userId, jidOrContact, filePath, caption = '') {
   const fileName = path.basename(resolved);
   const mimetype = MIME_MAP[ext] || 'application/octet-stream';
 
-  await ctx.sock.sendMessage(jid, {
+  await sendWithRetry(userId, ctx, jid, {
     document: fs.readFileSync(resolved),
     fileName,
     mimetype,
@@ -624,9 +751,7 @@ async function sendWhatsAppFile(userId, jidOrContact, filePath, caption = '') {
 
 async function sendWhatsAppMediaBuffer(userId, jidOrContact, { buffer, fileName, mimeType, caption = '' }) {
   const ctx = getSessionCtx(userId);
-  if (!ctx.sock || ctx.state.status !== 'connected') {
-    throw new Error('WhatsApp is not connected.');
-  }
+  await ensureConnected(userId, ctx);
   const jid = resolveJid(ctx, jidOrContact);
   if (!jid) throw new Error(`Could not resolve WhatsApp contact "${jidOrContact}".`);
 
@@ -635,7 +760,7 @@ async function sendWhatsAppMediaBuffer(userId, jidOrContact, { buffer, fileName,
     ? { image: buffer, caption: caption || undefined }
     : { document: buffer, fileName: fileName || 'attachment', mimetype: mimeType || 'application/octet-stream', caption: caption || undefined };
 
-  await ctx.sock.sendMessage(jid, payload);
+  await sendWithRetry(userId, ctx, jid, payload);
 
   // Save sent media locally so it renders immediately in Thread View
   const safeId = `sent-${Date.now()}`;

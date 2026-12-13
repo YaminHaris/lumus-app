@@ -74,6 +74,7 @@ function getSessionCtx(userId, profileId = 'default', label = null) {
       lastSentAt: 0,
       sendQueue: Promise.resolve(),
       mediaDownloadsCount: 0,
+      rawMediaMsgs: new Map(),
       contactNames: new Map(),
       lidToJid: new Map(),
       chats: existingChats,
@@ -545,14 +546,23 @@ function upsertMessage(ctx, msg) {
       .catch(() => {});
   }
 
-  // Auto-download/transcribe voice notes, images & PDFs from recent 7 days (capped at 25 per session boot so sync stays snappy)
-  const isLiveNow = Date.now() - tsMs < 10 * 60 * 1000;
-  const isRecentWeek = Date.now() - tsMs < 7 * 24 * 60 * 60 * 1000;
   const unwrapped = unwrapMessageContent(msg);
   const hasMedia = Boolean(unwrapped && (unwrapped.audioMessage || unwrapped.documentMessage || unwrapped.imageMessage || unwrapped.videoMessage));
-  if (hasMedia && ctx.sock && (isLiveNow || (isRecentWeek && ctx.mediaDownloadsCount < 25))) {
-    if (!isLiveNow) ctx.mediaDownloadsCount += 1;
-    processMediaAttachment(ctx, msg, jid, msgId, senderPrefix).catch(() => {});
+  if (hasMedia) {
+    // Store raw Baileys media descriptor for on-demand hydration when user opens older chats
+    if (ctx.rawMediaMsgs.size > 2000) {
+      const oldestKey = ctx.rawMediaMsgs.keys().next().value;
+      if (oldestKey) ctx.rawMediaMsgs.delete(oldestKey);
+    }
+    ctx.rawMediaMsgs.set(msgId, { msg, jid, msgId, senderPrefix });
+
+    // Pre-download recent 30-day media (up to 60 items per boot) + all live messages
+    const isLiveNow = Date.now() - tsMs < 10 * 60 * 1000;
+    const isRecentMonth = Date.now() - tsMs < 30 * 24 * 60 * 60 * 1000;
+    if (ctx.sock && (isLiveNow || (isRecentMonth && ctx.mediaDownloadsCount < 60))) {
+      if (!isLiveNow) ctx.mediaDownloadsCount += 1;
+      processMediaAttachment(ctx, msg, jid, msgId, senderPrefix).catch(() => {});
+    }
   }
 }
 
@@ -1073,6 +1083,41 @@ function restoreSavedSessions(userIds) {
   }
 }
 
+async function hydrateChatMedia(userId, jid, profileId = 'default', maxNow = 15) {
+  const ctx = getSessionCtx(userId, profileId || 'default');
+  if (!ctx.sock || !jid) return 0;
+  const chat = ctx.chats.get(jid);
+  if (!chat || !Array.isArray(chat.messages)) return 0;
+
+  const missing = [];
+  // Hydrate newest missing media first so visible bottom messages load immediately
+  for (let i = chat.messages.length - 1; i >= 0; i--) {
+    const m = chat.messages[i];
+    if (!m.mediaFile && ctx.rawMediaMsgs.has(m.id)) {
+      missing.push(ctx.rawMediaMsgs.get(m.id));
+      if (missing.length >= maxNow) break;
+    }
+  }
+  if (missing.length === 0) return 0;
+
+  // Download up to 4 concurrently
+  let done = 0;
+  for (let i = 0; i < missing.length; i += 4) {
+    const batch = missing.slice(i, i + 4);
+    await Promise.all(
+      batch.map(async (item) => {
+        try {
+          await processMediaAttachment(ctx, item.msg, item.jid, item.msgId, item.senderPrefix);
+          done++;
+        } catch {
+          // ignore individual media download expiry
+        }
+      })
+    );
+  }
+  return done;
+}
+
 module.exports = {
   startWhatsApp,
   waitForQR,
@@ -1082,4 +1127,5 @@ module.exports = {
   sendWhatsAppMediaBuffer,
   getWhatsAppStatus,
   restoreSavedSessions,
+  hydrateChatMedia,
 };

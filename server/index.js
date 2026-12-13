@@ -79,6 +79,7 @@ const {
   sendWhatsAppMediaBuffer,
   getWhatsAppStatus,
   restoreSavedSessions,
+  hydrateChatMedia,
 } = require('./whatsapp');
 const { resolveMailConfig, syncEmailsImap, sendEmailSmtp } = require('./email');
 const {
@@ -611,9 +612,19 @@ app.get('/api/inbox/:id/history', requireAuth, async (req, res) => {
   if (!item) return res.status(404).json({ ok: false, error: 'Inbox item not found' });
 
   if (item.channel === 'whatsapp') {
+    // On-demand download of older images, videos, PDFs & voice notes in this chat (max 4s wait so UI stays snappy)
+    try {
+      await Promise.race([
+        hydrateChatMedia(req.user.id, item.jid, item.accountId || 'default', 15),
+        new Promise((r) => setTimeout(r, 4000)),
+      ]);
+    } catch {
+      // ignore
+    }
+    const freshItem = getInboxItems(req.user.id, 150).find((i) => i.id === itemId) || item;
     const safeUser = String(req.user.id).replace(/[^a-zA-Z0-9_-]/g, '');
     const mediaDir = path.join(__dirname, '..', 'data', 'media', safeUser);
-    const hydratedMsgs = (item.messages || []).map((m) => {
+    const hydratedMsgs = (freshItem.messages || []).map((m) => {
       if (m.mediaFile) return m;
       const safeId = String(m.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
       if (!safeId) return m;
@@ -621,6 +632,7 @@ app.get('/api/inbox/:id/history', requireAuth, async (req, res) => {
         ['.pdf', 'pdf'],
         ['.jpg', 'image'],
         ['.png', 'image'],
+        ['.mp4', 'video'],
         ['.ogg', 'voice'],
       ]) {
         const candidate = `${safeId}${ext}`;

@@ -30,3 +30,18 @@ export LUMUS_ADMIN_SECRET="<your-admin-secret>"
 # Check usage & token volume across all clients
 ./manage_licenses.sh list
 ```
+
+### Enable Automated Razorpay Subscriptions & Auto-Kill-Switch
+```bash
+npx wrangler secret put RAZORPAY_KEY_ID
+npx wrangler secret put RAZORPAY_KEY_SECRET
+npx wrangler secret put RAZORPAY_WEBHOOK_SECRET
+# Optional (for auto-debit recurring subscriptions; omit to use Razorpay Payment Links):
+npx wrangler secret put RAZORPAY_PLAN_OPERATIONS   # ₹40,000/mo plan_id
+npx wrangler secret put RAZORPAY_PLAN_ENTERPRISE   # ₹65,000/mo plan_id
+npx wrangler deploy
+```
+Then in Razorpay Dashboard → **Settings → Webhooks**, add:
+- URL: `https://lumus-cloud-proxy.<your-subdomain>.workers.dev/v1/billing/webhook`
+- Events: `subscription.activated`, `subscription.charged`, `subscription.halted`, `subscription.cancelled`, `payment_link.paid`
+- Paste your Worker URL into `LUMUS_BILLING_CONFIG.workerUrl` in `lumus-site/index.html`.

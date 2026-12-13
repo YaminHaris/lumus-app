@@ -47,15 +47,53 @@ const ALLOWED_MODELS = new Set([
   'gemini-2.0-flash',
 ]);
 
-function json(body, status = 200) {
+function json(body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, X-Lumus-License-Key, X-Admin-Secret',
+      ...extraHeaders,
     },
   });
 }
+
+async function verifyRazorpaySignature(rawBody, signature, secret) {
+  if (!signature || !secret) return false;
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sigBuf = await crypto.subtle.sign('HMAC', key, enc.encode(rawBody));
+  const expected = Array.from(new Uint8Array(sigBuf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return expected === signature.trim().toLowerCase();
+}
+
+const PLAN_CONFIG = {
+  operations: {
+    name: 'Lumus Company Operations (30-Day Pilot)',
+    amountPaise: 40000 * 100,
+    seats: 10,
+    model: 'gemini-2.5-flash',
+    envPlanKey: 'RAZORPAY_PLAN_OPERATIONS',
+  },
+  enterprise: {
+    name: 'Lumus Enterprise & Multi-Desk Plan',
+    amountPaise: 65000 * 100,
+    seats: 25,
+    model: 'gemini-2.5-pro',
+    envPlanKey: 'RAZORPAY_PLAN_ENTERPRISE',
+  },
+};
 
 async function getLicense(env, key) {
   if (!key) return null;
@@ -122,8 +160,151 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
+    if (request.method === 'OPTIONS') {
+      return json({ ok: true }, 204);
+    }
+
     if (request.method === 'GET' && url.pathname === '/health') {
       return json({ ok: true, service: 'lumus-cloud-proxy', ts: new Date().toISOString() });
+    }
+
+    // --- Website Self-Serve Billing: Create Razorpay Subscription / Payment Link ---
+    if (request.method === 'POST' && url.pathname === '/v1/billing/checkout') {
+      const body = await request.json().catch(() => ({}));
+      const planId = body.plan === 'enterprise' ? 'enterprise' : 'operations';
+      const plan = PLAN_CONFIG[planId];
+      const company = String(body.company || '').trim();
+      const name = String(body.name || '').trim();
+      const email = String(body.email || '').trim().toLowerCase();
+      const phone = String(body.phone || '').trim();
+
+      if (!company || !email) {
+        return json({ ok: false, error: 'Company name and work email are required.' }, 400);
+      }
+      if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) {
+        return json({ ok: false, error: 'Payment gateway not yet configured on Worker.' }, 503);
+      }
+
+      const authHeader = 'Basic ' + btoa(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`);
+      const rzpPlanId = env[plan.envPlanKey];
+      const refId = `lumus-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const notes = { company, name, email, phone, plan: planId, ref_id: refId };
+
+      // Prefer recurring Razorpay Subscription if plan_id secret is set, else create a Razorpay Payment Link
+      let rzpRes;
+      if (rzpPlanId) {
+        rzpRes = await fetch('https://api.razorpay.com/v1/subscriptions', {
+          method: 'POST',
+          headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            plan_id: rzpPlanId,
+            total_count: 12,
+            customer_notify: 1,
+            notes,
+          }),
+        });
+      } else {
+        rzpRes = await fetch('https://api.razorpay.com/v1/payment_links', {
+          method: 'POST',
+          headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            amount: plan.amountPaise,
+            currency: 'INR',
+            description: `${plan.name} — ${company}`,
+            customer: { name: name || company, email, contact: phone || undefined },
+            notify: { sms: Boolean(phone), email: true },
+            notes,
+            callback_url: `https://yaminharis.github.io/lumus/?paid=1&ref=${encodeURIComponent(refId)}`,
+            callback_method: 'get',
+          }),
+        });
+      }
+
+      const rzpData = await rzpRes.json().catch(() => ({}));
+      if (!rzpRes.ok) {
+        return json({ ok: false, error: rzpData.error?.description || 'Could not initiate Razorpay checkout.' }, 502);
+      }
+      return json({
+        ok: true,
+        refId,
+        checkoutUrl: rzpData.short_url,
+        razorpayId: rzpData.id,
+      });
+    }
+
+    // --- Razorpay Webhook: Auto-Provision License on Pay, Auto-Kill on Cancel/Halt ---
+    if (request.method === 'POST' && url.pathname === '/v1/billing/webhook') {
+      const rawBody = await request.text();
+      const sig = request.headers.get('X-Razorpay-Signature') || '';
+      const valid = await verifyRazorpaySignature(rawBody, sig, env.RAZORPAY_WEBHOOK_SECRET);
+      if (!valid) {
+        return json({ ok: false, error: 'Invalid webhook signature' }, 401);
+      }
+
+      const evt = JSON.parse(rawBody || '{}');
+      const eventName = evt.event || '';
+      const entity =
+        evt.payload?.subscription?.entity ||
+        evt.payload?.payment_link?.entity ||
+        evt.payload?.payment?.entity ||
+        {};
+      const notes = entity.notes || {};
+      const rzpSubId = entity.id || '';
+
+      if (['subscription.activated', 'subscription.charged', 'payment_link.paid', 'payment.captured'].includes(eventName)) {
+        const planId = notes.plan === 'enterprise' ? 'enterprise' : 'operations';
+        const plan = PLAN_CONFIG[planId];
+        const company = notes.company || 'Lumus Client';
+        const existingKey = env.LICENSES && rzpSubId ? await env.LICENSES.get(`sub:${rzpSubId}`) : null;
+        const key = existingKey || generateLicenseKey(company);
+        const prev = existingKey ? await getLicense(env, existingKey) : null;
+        const record = {
+          ...(prev || {}),
+          key,
+          company,
+          email: notes.email || prev?.email || '',
+          phone: notes.phone || prev?.phone || '',
+          plan: planId,
+          seats: plan.seats,
+          model: plan.model,
+          active: true,
+          razorpayId: rzpSubId,
+          createdAt: prev?.createdAt || new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 35 * 86400000).toISOString(),
+        };
+        if (env.LICENSES) {
+          await saveLicense(env, key, record);
+          if (rzpSubId) await env.LICENSES.put(`sub:${rzpSubId}`, key);
+          if (notes.ref_id) await env.LICENSES.put(`ref:${notes.ref_id}`, JSON.stringify({ key, company, plan: planId }));
+        }
+        return json({ ok: true, provisioned: key });
+      }
+
+      if (['subscription.halted', 'subscription.cancelled', 'subscription.paused'].includes(eventName)) {
+        const key = env.LICENSES && rzpSubId ? await env.LICENSES.get(`sub:${rzpSubId}`) : null;
+        if (key) {
+          const lic = await getLicense(env, key);
+          if (lic) {
+            lic.active = false;
+            lic.pauseMessage = 'Subscription payment halted or cancelled. Renew via Lumus to reactivate.';
+            lic.updatedAt = new Date().toISOString();
+            await saveLicense(env, key, lic);
+          }
+        }
+        return json({ ok: true, paused: key || null });
+      }
+
+      return json({ ok: true, ignored: eventName });
+    }
+
+    // --- Post-Payment License Lookup (for Website Thank-You Screen) ---
+    if (request.method === 'GET' && url.pathname === '/v1/billing/status') {
+      const ref = (url.searchParams.get('ref') || '').trim();
+      if (!ref || !env.LICENSES) return json({ ok: false, ready: false });
+      const raw = await env.LICENSES.get(`ref:${ref}`);
+      if (!raw) return json({ ok: false, ready: false });
+      return json({ ok: true, ready: true, ...JSON.parse(raw) });
     }
 
     // --- Admin License Management (create / pause / resume / status / list) ---

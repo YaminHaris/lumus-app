@@ -43,6 +43,8 @@ function getSessionCtx(userId) {
       sendTimestamps: [],
       lastSentAt: 0,
       sendQueue: Promise.resolve(),
+      contactNames: new Map(),
+      lidToJid: new Map(),
       chats: existingChats,
       state: {
         status: 'disconnected',
@@ -99,6 +101,122 @@ function cleanPhoneFromJid(jid) {
   return String(jid || '').split('@')[0].split(':')[0];
 }
 
+function isPlaceholderName(name, jid) {
+  if (!name) return true;
+  const clean = String(name).trim();
+  if (!clean) return true;
+  const digitsOnly = clean.replace(/[\s+\-()]/g, '');
+  if (/^\d{7,}$/.test(digitsOnly)) return true;
+  return clean === cleanPhoneFromJid(jid);
+}
+
+function normalizePhoneJid(phoneOrJid) {
+  if (!phoneOrJid) return null;
+  const s = String(phoneOrJid).trim();
+  if (s.endsWith('@s.whatsapp.net')) return s.replace(/:\d+@/, '@');
+  const digits = s.replace(/\D/g, '');
+  if (digits.length >= 10 && digits.length <= 15) return `${digits}@s.whatsapp.net`;
+  return null;
+}
+
+function canonicalizeJid(ctx, jid, altJid = null) {
+  if (!jid) return null;
+  const cleanJid = String(jid).replace(/:\d+@/, '@');
+  const cleanAlt = altJid ? String(altJid).replace(/:\d+@/, '@') : null;
+
+  if (cleanJid.endsWith('@lid')) {
+    if (cleanAlt && cleanAlt.endsWith('@s.whatsapp.net')) {
+      ctx.lidToJid.set(cleanJid, cleanAlt);
+      return cleanAlt;
+    }
+    if (ctx.lidToJid.has(cleanJid)) {
+      return ctx.lidToJid.get(cleanJid);
+    }
+  } else if (cleanJid.endsWith('@s.whatsapp.net') && cleanAlt && cleanAlt.endsWith('@lid')) {
+    ctx.lidToJid.set(cleanAlt, cleanJid);
+  }
+  return cleanJid;
+}
+
+function resolveDisplayName(ctx, jid, fallbackPushName = '') {
+  const mapped = ctx.contactNames.get(jid);
+  if (mapped && !isPlaceholderName(mapped, jid)) return mapped;
+  if (fallbackPushName && !isPlaceholderName(fallbackPushName, jid)) return fallbackPushName;
+  const clean = cleanPhoneFromJid(jid);
+  if (jid && jid.endsWith('@s.whatsapp.net') && /^\d{10,15}$/.test(clean)) return `+${clean}`;
+  return clean;
+}
+
+function registerContacts(ctx, contacts) {
+  if (!Array.isArray(contacts) || contacts.length === 0) return;
+  for (const c of contacts) {
+    if (!c) continue;
+    const rawId = c.id ? String(c.id).replace(/:\d+@/, '@') : null;
+    const rawLid = c.lid ? String(c.lid).replace(/:\d+@/, '@') : null;
+    const phoneJid = normalizePhoneJid(c.phoneNumber || (rawId && rawId.endsWith('@s.whatsapp.net') ? rawId : null));
+    const bestName = (c.name || c.verifiedName || c.notify || '').trim();
+
+    if (rawLid && phoneJid) {
+      ctx.lidToJid.set(rawLid, phoneJid);
+    }
+    if (rawId && rawId.endsWith('@lid') && phoneJid) {
+      ctx.lidToJid.set(rawId, phoneJid);
+    }
+
+    if (bestName && !isPlaceholderName(bestName, rawId || phoneJid || '')) {
+      for (const k of [rawId, rawLid, phoneJid]) {
+        if (!k) continue;
+        // Prefer saved address-book c.name over notify
+        if (c.name || !ctx.contactNames.has(k)) {
+          ctx.contactNames.set(k, bestName);
+        }
+      }
+    }
+
+    // Merge any existing @lid chat into its canonical phone JID chat
+    const lidKey = rawLid || (rawId && rawId.endsWith('@lid') ? rawId : null);
+    if (lidKey && phoneJid && ctx.chats.has(lidKey) && lidKey !== phoneJid) {
+      const lidChat = ctx.chats.get(lidKey);
+      const target = ctx.chats.get(phoneJid);
+      if (target) {
+        const seen = new Set(target.messages.map((m) => m.id));
+        for (const m of lidChat.messages || []) {
+          if (!seen.has(m.id)) target.messages.push(m);
+        }
+        target.messages.sort((a, b) => (a.tsMs || 0) - (b.tsMs || 0));
+        if (target.messages.length > 200) target.messages = target.messages.slice(-200);
+        if ((lidChat.updatedMs || 0) > (target.updatedMs || 0) && lidChat.lastMessage !== 'Synced chat') {
+          target.lastMessage = lidChat.lastMessage;
+          target.summary = lidChat.summary;
+          target.timestamp = lidChat.timestamp;
+          target.updatedMs = lidChat.updatedMs;
+        }
+        if (bestName && isPlaceholderName(target.contact, phoneJid)) target.contact = bestName;
+        ctx.chats.delete(lidKey);
+        upsertInboxItem(ctx.userId, target);
+      } else {
+        lidChat.id = phoneJid;
+        lidChat.jid = phoneJid;
+        if (bestName) lidChat.contact = bestName;
+        ctx.chats.delete(lidKey);
+        ctx.chats.set(phoneJid, lidChat);
+        upsertInboxItem(ctx.userId, lidChat);
+      }
+    }
+
+    // Retroactively update display name on existing chat
+    for (const k of [phoneJid, rawId, rawLid]) {
+      if (k && bestName && ctx.chats.has(k)) {
+        const ch = ctx.chats.get(k);
+        if (c.name || isPlaceholderName(ch.contact, k)) {
+          ch.contact = bestName;
+          upsertInboxItem(ctx.userId, ch);
+        }
+      }
+    }
+  }
+}
+
 function formatTime(ts) {
   if (!ts) return 'Just now';
   const ms = Number(ts) > 1e12 ? Number(ts) : Number(ts) * 1000;
@@ -134,10 +252,16 @@ function extractText(msg) {
     m.imageMessage?.caption ||
     m.videoMessage?.caption ||
     m.documentMessage?.caption ||
+    m.buttonsResponseMessage?.selectedDisplayText ||
+    m.listResponseMessage?.title ||
+    m.templateButtonReplyMessage?.selectedDisplayText ||
     (m.imageMessage ? '[Image]' : '') ||
     (m.audioMessage ? '[Voice note]' : '') ||
     (m.videoMessage ? '[Video]' : '') ||
     (m.documentMessage ? `[Document: ${m.documentMessage.fileName || 'file'}]` : '') ||
+    (m.stickerMessage ? '[Sticker]' : '') ||
+    (m.locationMessage ? '[Location]' : '') ||
+    (m.contactMessage ? `[Contact: ${m.contactMessage.displayName || 'vCard'}]` : '') ||
     ''
   ).trim();
 }
@@ -279,21 +403,26 @@ async function processMediaAttachment(ctx, msg, jid, msgId, senderPrefix) {
 }
 
 function upsertMessage(ctx, msg) {
-  const jid = msg?.key?.remoteJid;
-  if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter')) return;
+  const rawJid = msg?.key?.remoteJid;
+  if (!rawJid || rawJid === 'status@broadcast' || rawJid.endsWith('@newsletter')) return;
+  const jid = canonicalizeJid(ctx, rawJid, msg?.key?.remoteJidAlt);
   const text = extractText(msg);
   if (!text) return;
 
   const fromMe = Boolean(msg.key?.fromMe);
   const ts = msg.messageTimestamp || Math.floor(Date.now() / 1000);
   const tsMs = Number(ts) > 1e12 ? Number(ts) : Number(ts) * 1000;
-  const senderPrefix = jid.endsWith('@g.us') && !fromMe && msg.pushName ? `${msg.pushName}: ` : '';
+  const pushName = !fromMe ? (msg.pushName || '') : '';
+  if (pushName && !jid.endsWith('@g.us') && !ctx.contactNames.has(jid)) {
+    ctx.contactNames.set(jid, pushName);
+  }
+  const senderPrefix = jid.endsWith('@g.us') && !fromMe && pushName ? `${pushName}: ` : '';
 
   const existing = ctx.chats.get(jid) || {
     id: jid,
     jid,
     channel: 'whatsapp',
-    contact: (!fromMe && msg.pushName) || cleanPhoneFromJid(jid),
+    contact: resolveDisplayName(ctx, jid, jid.endsWith('@g.us') ? '' : pushName),
     unread: !fromMe,
     timestamp: formatTime(ts),
     summary: text.slice(0, 120),
@@ -304,16 +433,17 @@ function upsertMessage(ctx, msg) {
     updatedMs: tsMs,
   };
 
-  if (!fromMe && msg.pushName && existing.contact === cleanPhoneFromJid(jid)) {
-    existing.contact = msg.pushName;
+  const betterName = resolveDisplayName(ctx, jid, jid.endsWith('@g.us') ? '' : pushName);
+  if (!isPlaceholderName(betterName, jid) && isPlaceholderName(existing.contact, jid)) {
+    existing.contact = betterName;
   }
 
-  if (tsMs >= (existing.updatedMs || 0)) {
+  if (existing.lastMessage === 'Synced chat' || tsMs >= (existing.updatedMs || 0)) {
     existing.unread = !fromMe;
     existing.timestamp = formatTime(ts);
     existing.lastMessage = fromMe ? `You: ${text}` : `${senderPrefix}${text}`;
     existing.summary = existing.lastMessage.slice(0, 120);
-    existing.updatedMs = tsMs;
+    existing.updatedMs = Math.max(tsMs, existing.updatedMs || 0);
   }
 
   const msgId = msg.key?.id || `m-${tsMs}`;
@@ -496,47 +626,66 @@ async function startWhatsApp(userId) {
     });
 
     sock.ev.on('contacts.upsert', (contacts) => {
-      if (!Array.isArray(contacts)) return;
-      for (const c of contacts) {
-        const name = c.name || c.notify || c.verifiedName;
-        if (c.id && name && ctx.chats.has(c.id)) {
-          ctx.chats.get(c.id).contact = name;
-          upsertInboxItem(userId, ctx.chats.get(c.id));
-        }
-      }
+      registerContacts(ctx, contacts);
     });
 
-    sock.ev.on('messaging-history.set', ({ messages, chats }) => {
+    sock.ev.on('contacts.update', (contacts) => {
+      registerContacts(ctx, contacts);
+    });
+
+    sock.ev.on('messaging-history.set', ({ messages, chats, contacts }) => {
+      // 1. Register all contacts & @lid -> @s.whatsapp.net mappings FIRST so names resolve immediately
+      registerContacts(ctx, contacts);
+
+      // 2. Register chat names / LIDs and extract embedded chat.messages from Baileys v7 history payload
+      let embeddedCount = 0;
       if (Array.isArray(chats)) {
         for (const c of chats) {
           if (!c.id || c.id === 'status@broadcast' || c.id.endsWith('@newsletter')) continue;
-          if (!ctx.chats.has(c.id)) {
-            const item = {
-              id: c.id,
-              jid: c.id,
-              channel: 'whatsapp',
-              contact: c.name || c.notify || cleanPhoneFromJid(c.id),
-              unread: Boolean(c.unreadCount && c.unreadCount > 0),
-              timestamp: c.conversationTimestamp ? formatTime(c.conversationTimestamp) : 'Synced',
-              summary: 'Synced chat',
-              lastMessage: 'Synced chat',
-              mediaType: '',
-              mediaText: '',
-              messages: [],
-              updatedMs: (Number(c.conversationTimestamp) || 0) * 1000,
-            };
-            ctx.chats.set(c.id, item);
-            upsertInboxItem(userId, item);
-          } else if (c.name) {
-            ctx.chats.get(c.id).contact = c.name;
-            upsertInboxItem(userId, ctx.chats.get(c.id));
+          const canon = canonicalizeJid(ctx, c.id, c.pnJid || c.lidJid);
+          const chatName = (c.name || c.notify || '').trim();
+          if (chatName && !isPlaceholderName(chatName, canon)) {
+            ctx.contactNames.set(canon, chatName);
+          }
+          if (Array.isArray(c.messages)) {
+            for (const entry of c.messages) {
+              const rawMsg = entry?.message || entry;
+              if (rawMsg && rawMsg.key) {
+                upsertMessage(ctx, rawMsg);
+                embeddedCount++;
+              }
+            }
           }
         }
       }
+
+      // 3. Process top-level history messages
       if (Array.isArray(messages)) {
         for (const m of messages) upsertMessage(ctx, m);
       }
-      logAudit(userId, 'whatsapp', `History synced (${chats?.length || 0} chats, ${messages?.length || 0} messages)`);
+
+      // 4. Refresh display names on all synced chats
+      if (Array.isArray(chats)) {
+        for (const c of chats) {
+          if (!c.id || c.id === 'status@broadcast' || c.id.endsWith('@newsletter')) continue;
+          const canon = canonicalizeJid(ctx, c.id, c.pnJid || c.lidJid);
+          if (ctx.chats.has(canon)) {
+            const ch = ctx.chats.get(canon);
+            const better = resolveDisplayName(ctx, canon, c.name || c.notify || '');
+            if (!isPlaceholderName(better, canon)) {
+              ch.contact = better;
+            }
+            if (c.unreadCount && c.unreadCount > 0) ch.unread = true;
+            upsertInboxItem(userId, ch);
+          }
+        }
+      }
+
+      logAudit(
+        userId,
+        'whatsapp',
+        `History synced (${contacts?.length || 0} contacts, ${chats?.length || 0} chats, ${(messages?.length || 0) + embeddedCount} messages)`
+      );
     });
 
     sock.ev.on('messages.upsert', ({ messages }) => {

@@ -677,7 +677,7 @@ app.get('/api/email/message/:msgId', requireAuth, async (req, res) => {
   }
 });
 
-const SAFE_INLINE_MIMES = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp', 'audio/ogg']);
+const SAFE_INLINE_MIMES = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp', 'audio/ogg', 'video/mp4']);
 
 app.get('/api/email/message/:msgId/attachment/:attId', requireAuth, async (req, res) => {
   const em = getUserSettings(req.user.id).email;
@@ -716,6 +716,8 @@ app.get('/api/media/:file', requireAuth, (req, res) => {
       ? 'image/png'
       : ext === '.ogg'
       ? 'audio/ogg'
+      : ext === '.mp4'
+      ? 'video/mp4'
       : 'application/octet-stream';
   const isSafeInline = SAFE_INLINE_MIMES.has(mime);
   res.setHeader('Content-Type', mime);

@@ -676,6 +676,8 @@ async function openInspector(item) {
             const url = `/api/media/${encodeURIComponent(m.mediaFile)}`;
             if (m.mediaType === 'image') {
               mediaHtml = `<a href="${url}" target="_blank" rel="noopener"><img class="wa-media-img" src="${url}" alt="WhatsApp Image" /></a>`;
+            } else if (m.mediaType === 'video') {
+              mediaHtml = `<video class="wa-media-img" controls preload="metadata" src="${url}" style="max-height:280px;border-radius:10px;background:#000;"></video>`;
             } else if (m.mediaType === 'pdf') {
               mediaHtml = `<a class="media-pdf-card" href="${url}" target="_blank" rel="noopener"><span>📄 ${escapeHtml(m.fileName || 'Document.pdf')}</span><span class="mono-badge">Open Full</span></a><iframe class="media-pdf-frame" src="${url}" title="PDF Preview"></iframe>`;
             } else if (m.mediaType === 'voice') {
@@ -1142,6 +1144,8 @@ async function init() {
                 const url = `/api/media/${encodeURIComponent(m.mediaFile)}`;
                 if (m.mediaType === 'image') {
                   mediaHtml = `<a href="${url}" target="_blank" rel="noopener"><img class="wa-media-img" src="${url}" alt="WhatsApp Image" /></a>`;
+                } else if (m.mediaType === 'video') {
+                  mediaHtml = `<video class="wa-media-img" controls preload="metadata" src="${url}" style="max-height:280px;border-radius:10px;background:#000;"></video>`;
                 } else if (m.mediaType === 'pdf') {
                   mediaHtml = `<a class="media-pdf-card" href="${url}" target="_blank" rel="noopener"><span>📄 ${escapeHtml(m.fileName || 'Document.pdf')}</span><span class="mono-badge">Open Full</span></a><iframe class="media-pdf-frame" src="${url}" title="PDF Preview"></iframe>`;
                 } else if (m.mediaType === 'voice') {

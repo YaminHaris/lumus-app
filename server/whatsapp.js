@@ -333,8 +333,11 @@ async function processMediaAttachment(ctx, msg, jid, msgId, senderPrefix) {
         String(m.documentMessage.fileName || '').toLowerCase().endsWith('.pdf'))
   );
   const isImage = Boolean(m.imageMessage);
+  const isVideo = Boolean(m.videoMessage);
 
-  if (!isVoice && !isPdf && !isImage) return;
+  if (!isVoice && !isPdf && !isImage && !isVideo) return;
+  // Skip very large videos (>25MB) to keep sync fast
+  if (isVideo && Number(m.videoMessage?.fileLength || 0) > 25 * 1024 * 1024) return;
 
   try {
     const mediaDir = getMediaDir(ctx.userId);
@@ -431,6 +434,13 @@ async function processMediaAttachment(ctx, msg, jid, msgId, senderPrefix) {
       }
       // Keep the visible bubble clean (caption only, never raw OCR gibberish)
       extractedLabel = caption || '';
+    } else if (isVideo) {
+      mediaFile = `${safeMsgId}.mp4`;
+      mediaType = 'video';
+      fileName = 'video.mp4';
+      const p = path.join(mediaDir, mediaFile);
+      fs.writeFileSync(p, buf);
+      extractedLabel = m.videoMessage?.caption ? `${m.videoMessage.caption}` : '';
     }
 
     if (!mediaFile) return;
@@ -539,7 +549,7 @@ function upsertMessage(ctx, msg) {
   const isLiveNow = Date.now() - tsMs < 10 * 60 * 1000;
   const isRecentWeek = Date.now() - tsMs < 7 * 24 * 60 * 60 * 1000;
   const unwrapped = unwrapMessageContent(msg);
-  const hasMedia = Boolean(unwrapped && (unwrapped.audioMessage || unwrapped.documentMessage || unwrapped.imageMessage));
+  const hasMedia = Boolean(unwrapped && (unwrapped.audioMessage || unwrapped.documentMessage || unwrapped.imageMessage || unwrapped.videoMessage));
   if (hasMedia && ctx.sock && (isLiveNow || (isRecentWeek && ctx.mediaDownloadsCount < 25))) {
     if (!isLiveNow) ctx.mediaDownloadsCount += 1;
     processMediaAttachment(ctx, msg, jid, msgId, senderPrefix).catch(() => {});

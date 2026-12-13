@@ -6,7 +6,9 @@ const {
   logAudit,
   upsertInboxItem,
   clearInboxChannel,
+  deleteInboxItem,
   getInboxItems,
+  getUserSettings,
   listWhatsAppProfiles,
   upsertWhatsAppProfile,
   deleteWhatsAppProfile,
@@ -71,6 +73,7 @@ function getSessionCtx(userId, profileId = 'default', label = null) {
       sendTimestamps: [],
       lastSentAt: 0,
       sendQueue: Promise.resolve(),
+      mediaDownloadsCount: 0,
       contactNames: new Map(),
       lidToJid: new Map(),
       chats: existingChats,
@@ -242,13 +245,17 @@ function registerContacts(ctx, contacts) {
           target.updatedMs = lidChat.updatedMs;
         }
         if (bestName && isPlaceholderName(target.contact, phoneJid)) target.contact = bestName;
+        const oldDbId = lidChat.id;
         ctx.chats.delete(lidKey);
+        if (oldDbId && oldDbId !== target.id) deleteInboxItem(ctx.userId, oldDbId);
         upsertInboxItem(ctx.userId, target);
       } else {
-        lidChat.id = phoneJid;
+        const oldDbId = lidChat.id;
+        lidChat.id = ctx.profileId === 'default' ? phoneJid : `${ctx.profileId}::${phoneJid}`;
         lidChat.jid = phoneJid;
         if (bestName) lidChat.contact = bestName;
         ctx.chats.delete(lidKey);
+        if (oldDbId && oldDbId !== lidChat.id) deleteInboxItem(ctx.userId, oldDbId);
         ctx.chats.set(phoneJid, lidChat);
         upsertInboxItem(ctx.userId, lidChat);
       }
@@ -366,7 +373,8 @@ async function processMediaAttachment(ctx, msg, jid, msgId, senderPrefix) {
       }
 
       logAudit(ctx.userId, 'media', `Saved voice note (${mediaFile}); transcribing…`);
-      const res = await transcribeAudio(p);
+      const userLlmKey = getUserSettings(ctx.userId)?.llm?.apiKey || '';
+      const res = await transcribeAudio(p, userLlmKey);
       if (res?.text) {
         mediaText = res.text;
         extractedLabel = `[Voice (${res.language}): "${res.text}"]`;
@@ -527,10 +535,13 @@ function upsertMessage(ctx, msg) {
       .catch(() => {});
   }
 
-  // Only auto-download/transcribe media on live messages (not hundreds of old history messages at once)
-  const isRecentLive = Date.now() - tsMs < 10 * 60 * 1000;
+  // Auto-download/transcribe voice notes, images & PDFs from recent 7 days (capped at 25 per session boot so sync stays snappy)
+  const isLiveNow = Date.now() - tsMs < 10 * 60 * 1000;
+  const isRecentWeek = Date.now() - tsMs < 7 * 24 * 60 * 60 * 1000;
   const unwrapped = unwrapMessageContent(msg);
-  if (isRecentLive && ctx.sock && unwrapped && (unwrapped.audioMessage || unwrapped.documentMessage || unwrapped.imageMessage)) {
+  const hasMedia = Boolean(unwrapped && (unwrapped.audioMessage || unwrapped.documentMessage || unwrapped.imageMessage));
+  if (hasMedia && ctx.sock && (isLiveNow || (isRecentWeek && ctx.mediaDownloadsCount < 25))) {
+    if (!isLiveNow) ctx.mediaDownloadsCount += 1;
     processMediaAttachment(ctx, msg, jid, msgId, senderPrefix).catch(() => {});
   }
 }

@@ -173,6 +173,13 @@ try {
   // column already exists
 }
 
+// Auto-clean legacy empty 'Synced chat' stubs from earlier builds on startup
+try {
+  db.exec("DELETE FROM inbox_items WHERE channel = 'whatsapp' AND last_message = 'Synced chat' AND (messages_json = '[]' OR messages_json = '')");
+} catch {
+  // ignore
+}
+
 const DEFAULT_MEMORY = `# Lumus Workspace Memory
 
 ## Company & Operations Rules
@@ -551,6 +558,10 @@ function clearInboxChannel(userId, channel, accountId = null) {
   }
 }
 
+function deleteInboxItem(userId, itemId) {
+  db.prepare('DELETE FROM inbox_items WHERE user_id = ? AND id = ?').run(userId, itemId);
+}
+
 function getInboxItems(userId, limit = 50) {
   return db
     .prepare('SELECT * FROM inbox_items WHERE user_id = ? ORDER BY updated_ms DESC LIMIT ?')
@@ -849,6 +860,7 @@ module.exports = {
   updateMessageAction,
   upsertInboxItem,
   clearInboxChannel,
+  deleteInboxItem,
   getInboxItems,
   listApprovedFolders,
   addApprovedFolder,
